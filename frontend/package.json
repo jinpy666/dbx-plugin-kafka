@@ -27,7 +27,7 @@
   },
   "devDependencies": {
     "@codemirror/lint": "^6.9.8",
-    "@types/node": "26.6.4",
+    "@types/node": "26.6.11",
     "@vitejs/plugin-vue": "6.0.10",
     "@vitest/coverage-v8": "^4.1.11",
     "@vue/test-utils": "^2.6.0",
