@@ -16,7 +16,7 @@
   "source": "https://github.com/jinpy666/dbx-plugin-kafka",
   "homepage": "https://github.com/jinpy666/dbx-plugin-kafka",
   "license": "MIT",
-  "releaseNotes": "Kafka Studio v0.1.59 正式版。相对 v0.1.58：新增 Kafka Connect 原生管理面板（PR #86）——多 worker 集群发现、连接器配置校验/创建/更新、任务巡检与失败隔离、受控生命周期操作（pause/resume、connector/task 重启、stop、offset reset、delete），只读连接拦截全部写操作、删除与 offset 重置需 allow_delete + 精确名称确认，PASSWORD 元数据脱敏且上游错误体/trace 出 sidecar 前脱敏，凭据仅存宿主 Secret Store，协议新增 14 个 kafka/connect/* 方法（契约与协议文档同步）；TLS 证书支持 DBX 服务器侧文件路径（普通文件 ≤1MiB，私钥经 Secret Store）；Connect 文案七语全量、TLS 描述恢复本地化；Connect 验收 C1–C7（no skips）进入 CI 与 release 冒烟；依赖例行升级（aws-sdk-go-v2 config 1.33.16 / credentials 1.20.16、happy-dom 21.0.4、@vitejs/plugin-vue 6.0.10）。",
+  "releaseNotes": "预发布版（0.1.60-beta.1）。相对 v0.1.59：依赖例行升级——@lucide/vue 1.48.0 → 1.87.0、@codemirror/commands 6.11.1 → 6.11.2、franz-go kmsg 1.15.1 → 1.15.3、franz-go sasl/kerberos 1.1.0 → 1.1.1；其余功能与协议无变更。（#95、#96、#97、#98）",
   "localizations": {
     "zh-CN": {
       "name": "Kafka Studio",
