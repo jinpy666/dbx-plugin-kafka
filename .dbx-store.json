@@ -16,7 +16,7 @@
   "source": "https://github.com/jinpy666/dbx-plugin-kafka",
   "homepage": "https://github.com/jinpy666/dbx-plugin-kafka",
   "license": "MIT",
-  "releaseNotes": "预发布版（0.1.60-beta.1）。相对 v0.1.59：依赖例行升级——@lucide/vue 1.48.0 → 1.87.0、@codemirror/commands 6.11.1 → 6.11.2、franz-go kmsg 1.15.1 → 1.15.3、franz-go sasl/kerberos 1.1.0 → 1.1.1；其余功能与协议无变更。（#95、#96、#97、#98）",
+  "releaseNotes": "正式版（0.1.60）。相对 v0.1.59：依赖例行升级——@lucide/vue 1.48.0 → 1.87.0、@codemirror/commands 6.11.1 → 6.11.2、franz-go kmsg 1.15.1 → 1.15.3、franz-go sasl/kerberos 1.1.0 → 1.1.1；其余功能与协议无变更。（#95、#96、#97、#98）",
   "localizations": {
     "zh-CN": {
       "name": "Kafka Studio",
