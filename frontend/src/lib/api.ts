@@ -483,8 +483,14 @@ export interface ConnectCluster { name: string; url: string; auth?: "none" | "ba
 export interface ConnectTask { id: number; state: string; workerId: string; trace?: string }
 export interface ConnectConnector {
   name: string; type?: string; state?: string; workerId?: string; trace?: string;
-  tasks: ConnectTask[]; topics: string[]; consumerGroup?: string; error?: string;
+  tasks: ConnectTask[]; topics: string[]; consumerGroup?: string; connectorClass?: string; error?: string;
 }
+/** kafka/connect/overview: kafbat getConnects(withStats) + getAllConnectors. */
+export interface ConnectClusterOverview {
+  name: string; url: string; version?: string; commit?: string; kafkaClusterId?: string;
+  connectorsCount: number; failedConnectorsCount: number; tasksCount: number; failedTasksCount: number; error?: string;
+}
+export interface ConnectOverviewConnector extends ConnectConnector { cluster: string; tasksCount: number; failedTasksCount: number }
 export interface ConnectPlugin { class: string; type: string; version: string }
 export interface ConnectDefinition { name: string; type: string; required: boolean; default_value?: unknown; documentation?: string }
 export interface ConnectValidation { errorCount: number; fields: Array<{ name: string; type: string; required: boolean; errorCount: number }> }
@@ -493,6 +499,7 @@ export type ConnectAction = "pause" | "resume" | "stop" | "restart" | "restart-a
 
 export const kafkaApi = {
   connectClusters() { return callKafka<{ clusters: ConnectCluster[] }>("kafka/connect/clusters/list"); },
+  connectOverview() { return callKafka<{ clusters: ConnectClusterOverview[]; connectors: ConnectOverviewConnector[] }>("kafka/connect/overview"); },
   connectTest(cluster: string) { return callKafka<{ version: string; commit: string; kafkaClusterId: string }>("kafka/connect/test", { cluster }); },
   connectList(cluster: string) { return callKafka<{ connectors: ConnectConnector[] }>("kafka/connect/connectors/list", { cluster }); },
   connectGet(cluster: string, connector: string) { return callKafka<{ connector: ConnectConnector }>("kafka/connect/connectors/get", { cluster, connector }); },

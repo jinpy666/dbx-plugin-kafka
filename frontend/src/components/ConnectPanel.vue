@@ -1,9 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { RefreshCw } from "@lucide/vue";
-import { kafkaApi, type ConnectAction, type ConnectCluster, type ConnectConnector, type ConnectDefinition, type ConnectOperationResult, type ConnectPlugin, type ConnectValidation } from "../lib/api";
+import { kafkaApi, type ConnectAction, type ConnectCluster, type ConnectClusterOverview, type ConnectConnector, type ConnectDefinition, type ConnectOperationResult, type ConnectPlugin, type ConnectValidation } from "../lib/api";
 import { useModalBehavior } from "../lib/modalBehavior";
 import { t } from "../lib/i18n";
+import { toCsv } from "../lib/adminFormat";
+import { saveTextFile } from "../lib/download";
+
+/** Cluster selector value for the all-clusters overview (kafbat getConnects/getAllConnectors). */
+const ALL = "*";
+type ConnectRow = ConnectConnector & { cluster?: string; failedTasksCount?: number };
+type SortKey = "name" | "cluster" | "connectorClass" | "type" | "state" | "tasks";
 
 const props = defineProps<{ canWrite: boolean; canDelete: boolean; topicFilter?: string }>();
 const emit = defineEmits<{
@@ -12,7 +19,13 @@ const emit = defineEmits<{
 }>();
 const clusters = ref<ConnectCluster[]>([]);
 const cluster = ref("");
-const connectors = ref<ConnectConnector[]>([]);
+const connectors = ref<ConnectRow[]>([]);
+const overviewClusters = ref<ConnectClusterOverview[]>([]);
+const sortKey = ref<SortKey>("name");
+const sortDescending = ref(false);
+/** Connector to select once the overview has switched to its cluster. */
+let pendingSelect = "";
+const isAll = computed(() => cluster.value === ALL);
 const selectedName = ref("");
 const search = ref("");
 const loading = ref(false);
@@ -20,7 +33,50 @@ const busy = ref(false);
 const plugins = ref<ConnectPlugin[]>([]);
 const unavailable = ref<string[]>([]);
 const selected = computed(() => connectors.value.find(row => row.name === selectedName.value));
-const visible = computed(() => connectors.value.filter(row => (!props.topicFilter || row.topics.includes(props.topicFilter)) && row.name.toLowerCase().includes(search.value.toLowerCase())));
+function sortValue(row: ConnectRow, key: SortKey): string | number {
+  if (key === "tasks") return row.tasks.length;
+  return String(row[key] ?? "").toLowerCase();
+}
+function failedTasks(row: ConnectRow) { return row.failedTasksCount ?? row.tasks.filter(task => task.state === "FAILED").length; }
+function shortClass(value?: string) { return value ? value.slice(value.lastIndexOf(".") + 1) : "—"; }
+const visible = computed(() => {
+  const needle = search.value.toLowerCase();
+  // kafbat getAllConnectors search: name, class, type, state and topics.
+  const rows = connectors.value.filter(row => (!props.topicFilter || row.topics.includes(props.topicFilter))
+    && (!needle || [row.name, row.connectorClass, row.type, row.state, row.cluster, ...row.topics].some(value => value?.toLowerCase().includes(needle))));
+  const direction = sortDescending.value ? -1 : 1;
+  return [...rows].sort((a, b) => {
+    const left = sortValue(a, sortKey.value), right = sortValue(b, sortKey.value);
+    if (left !== right) return (left < right ? -1 : 1) * direction;
+    return a.name.localeCompare(b.name);
+  });
+});
+function sortBy(key: SortKey) {
+  if (sortKey.value === key) sortDescending.value = !sortDescending.value;
+  else { sortKey.value = key; sortDescending.value = false; }
+}
+function sortMark(key: SortKey) { return sortKey.value === key ? (sortDescending.value ? " ▼" : " ▲") : ""; }
+function selectRow(row: ConnectRow) {
+  if (isAll.value && row.cluster) { pendingSelect = row.name; cluster.value = row.cluster; return; }
+  selectedName.value = row.name;
+}
+async function exportCsv() {
+  const rows = visible.value.map(row => ({
+    cluster: row.cluster ?? cluster.value, name: row.name, connectorClass: row.connectorClass ?? "", type: row.type ?? "", state: row.state ?? "",
+    tasks: row.tasks.length, failedTasks: failedTasks(row),
+    topics: row.topics.join(" "), consumerGroup: row.consumerGroup ?? "", error: row.error ?? "",
+  }));
+  const csv = toCsv(rows, [
+    { key: "cluster", label: "Connect" }, { key: "name", label: "Name" }, { key: "connectorClass", label: "Class" }, { key: "type", label: "Type" },
+    { key: "state", label: "State" }, { key: "tasks", label: "Tasks" }, { key: "failedTasks", label: "Failed tasks" },
+    { key: "topics", label: "Topics" }, { key: "consumerGroup", label: "Consumer group" }, { key: "error", label: "Error" },
+  ]);
+  try {
+    const outcome = await saveTextFile("connectors.csv", "text/csv", csv);
+    if (outcome.mode !== "canceled") emit("notify", t("connect.exported", { count: rows.length }));
+  }
+  catch (cause) { fail(cause); }
+}
 const actions: ConnectAction[] = ["pause", "resume", "stop", "restart", "restart-all", "restart-failed"];
 let loadSequence = 0;
 let editorSequence = 0;
@@ -54,15 +110,24 @@ async function load() {
   loading.value = true;
   emit("error", "");
   try {
+    if (target === ALL) {
+      const result = await kafkaApi.connectOverview();
+      if (sequence !== loadSequence || disposed) return;
+      overviewClusters.value = result.clusters ?? [];
+      connectors.value = result.connectors ?? [];
+      selectedName.value = "";
+      return;
+    }
     const result = await kafkaApi.connectList(target);
     if (sequence !== loadSequence || disposed) return;
     connectors.value = result.connectors ?? [];
+    if (pendingSelect) { selectedName.value = pendingSelect; pendingSelect = ""; }
     if (!connectors.value.some(row => row.name === selectedName.value)) selectedName.value = "";
   } catch (cause) { if (sequence === loadSequence) fail(cause); }
   finally { if (sequence === loadSequence) loading.value = false; }
 }
 watch(cluster, () => {
-  connectors.value = []; selectedName.value = ""; plugins.value = []; unavailable.value = [];
+  connectors.value = []; overviewClusters.value = []; selectedName.value = ""; plugins.value = []; unavailable.value = [];
   editorOpen.value = false; confirmation.value = null; editorSequence++;
   void load();
 });
@@ -156,29 +221,52 @@ onBeforeUnmount(() => { disposed = true; loadSequence++; editorSequence++; confi
 <template>
   <section class="section-block panel-fill connect-panel">
     <div class="result-meta">
-      <label>{{ t('connect.cluster') }} <select v-model="cluster" :disabled="busy" :aria-label="t('connect.cluster')"><option v-for="item in clusters" :key="item.name" :value="item.name">{{ item.name }}</option></select></label>
+      <label>{{ t('connect.cluster') }} <select v-model="cluster" :disabled="busy" :aria-label="t('connect.cluster')"><option v-if="clusters.length" :value="ALL">{{ t('connect.allClusters') }}</option><option v-for="item in clusters" :key="item.name" :value="item.name">{{ item.name }}</option></select></label>
       <span class="inline-actions">
-        <button type="button" :disabled="!cluster || busy" @click="testConnection">{{ t('connect.test') }}</button>
-        <button type="button" data-action="create" :disabled="!cluster || !canWrite || busy" @click="openEditor('create')">{{ t('connect.create') }}</button>
+        <button type="button" :disabled="!cluster || isAll || busy" @click="testConnection">{{ t('connect.test') }}</button>
+        <button type="button" data-action="create" :disabled="!cluster || isAll || !canWrite || busy" @click="openEditor('create')">{{ t('connect.create') }}</button>
         <button type="button" class="icon-button" :title="t('refresh')" :disabled="!cluster || busy || loading" @click="load"><RefreshCw :class="{ spinning: loading }" /></button>
       </span>
     </div>
     <p v-if="clusters.length === 0" class="empty">{{ t('connect.setup') }}</p>
     <template v-else>
+      <table v-if="isAll && overviewClusters.length" class="connect-table connect-overview" :aria-label="t('connect.overview')">
+        <thead><tr><th>{{ t('connect.clusterColumn') }}</th><th>{{ t('connect.version') }}</th><th>{{ t('connect.connectors') }}</th><th>{{ t('connect.failedConnectors') }}</th><th>{{ t('connect.tasks') }}</th><th>{{ t('connect.failedTasks') }}</th></tr></thead>
+        <tbody>
+          <tr v-for="item in overviewClusters" :key="item.name">
+            <td><button type="button" class="connector-name" @click="cluster = item.name">{{ item.name }}</button><p v-if="item.error" role="status">{{ t('connect.unreachable', { error: item.error }) }}</p></td>
+            <td>{{ item.version || '—' }}</td><td>{{ item.connectorsCount }}</td>
+            <td><span :class="{ 'badge badge-warn': item.failedConnectorsCount > 0 }">{{ item.failedConnectorsCount }}</span></td>
+            <td>{{ item.tasksCount }}</td>
+            <td><span :class="{ 'badge badge-warn': item.failedTasksCount > 0 }">{{ item.failedTasksCount }}</span></td>
+          </tr>
+        </tbody>
+      </table>
       <div class="result-meta">
         <input v-model="search" :placeholder="t('connect.search')" :aria-label="t('connect.search')" />
         <span v-if="topicFilter">{{ t('connect.topicFilter', { topic: topicFilter }) }} <button type="button" @click="emit('clear-filter')">{{ t('connect.allTopics') }}</button></span>
         <span role="status">{{ loading ? t('tree.loading') : visible.length }}</span>
+        <button type="button" data-export :disabled="loading || !visible.length" @click="exportCsv">{{ t('connect.exportCsv') }}</button>
       </div>
       <div class="connect-scroll">
         <table class="connect-table">
-          <thead><tr><th>{{ t('connect.name') }}</th><th>{{ t('connect.type') }}</th><th>{{ t('connect.state') }}</th><th>{{ t('connect.worker') }}</th><th>{{ t('connect.tasks') }}</th></tr></thead>
+          <thead><tr>
+            <th><button type="button" class="sort-button" @click="sortBy('name')">{{ t('connect.name') }}{{ sortMark('name') }}</button></th>
+            <th v-if="isAll"><button type="button" class="sort-button" @click="sortBy('cluster')">{{ t('connect.clusterColumn') }}{{ sortMark('cluster') }}</button></th>
+            <th><button type="button" class="sort-button" @click="sortBy('connectorClass')">{{ t('connect.connectorClass') }}{{ sortMark('connectorClass') }}</button></th>
+            <th><button type="button" class="sort-button" @click="sortBy('type')">{{ t('connect.type') }}{{ sortMark('type') }}</button></th>
+            <th><button type="button" class="sort-button" @click="sortBy('state')">{{ t('connect.state') }}{{ sortMark('state') }}</button></th>
+            <th>{{ t('connect.worker') }}</th>
+            <th><button type="button" class="sort-button" @click="sortBy('tasks')">{{ t('connect.tasks') }}{{ sortMark('tasks') }}</button></th>
+          </tr></thead>
           <tbody>
             <tr v-for="row in visible" :key="row.name" :class="{ 'is-selected': selectedName === row.name }">
-              <td><button type="button" class="connector-name" @click="selectedName = row.name">{{ row.name }}</button><p v-if="row.error" role="status">{{ row.error }}</p></td>
-              <td>{{ row.type || '—' }}</td><td><span class="badge" :class="{ 'badge-warn': row.state === 'FAILED' }">{{ row.state || '—' }}</span></td><td>{{ row.workerId || '—' }}</td><td>{{ row.tasks.length }}</td>
+              <td><button type="button" class="connector-name" @click="selectRow(row)">{{ row.name }}</button><p v-if="row.error" role="status">{{ row.error }}</p></td>
+              <td v-if="isAll">{{ row.cluster }}</td>
+              <td :title="row.connectorClass">{{ shortClass(row.connectorClass) }}</td>
+              <td>{{ row.type || '—' }}</td><td><span class="badge" :class="{ 'badge-warn': row.state === 'FAILED' }">{{ row.state || '—' }}</span></td><td>{{ row.workerId || '—' }}</td><td>{{ row.tasks.length }}<span v-if="failedTasks(row) > 0" class="badge badge-warn failed-count" :title="t('connect.failedTasks')">{{ failedTasks(row) }}</span></td>
             </tr>
-            <tr v-if="!loading && !visible.length"><td colspan="5" class="empty">{{ t('connect.empty') }}</td></tr>
+            <tr v-if="!loading && !visible.length"><td :colspan="isAll ? 7 : 6" class="empty">{{ t('connect.empty') }}</td></tr>
           </tbody>
         </table>
       </div>
@@ -245,6 +333,9 @@ button:not(.icon-button) { border: 1px solid var(--border); border-radius: 4px; 
 button:not(:disabled):hover { background: color-mix(in srgb, var(--primary) 12%, var(--background)); }
 button:disabled { cursor: not-allowed; opacity: .45; }
 input, select, textarea { border: 1px solid var(--border); border-radius: 4px; background: var(--background); color: var(--foreground); padding: 5px 8px; font: inherit; }
+.connect-overview { flex-shrink: 0; }
+.sort-button { border: 0 !important; background: transparent !important; padding: 0 !important; font-weight: 600; color: inherit; }
+.failed-count { margin-left: 6px; }
 .connector-name { border: 0 !important; background: transparent !important; padding: 0 !important; }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 </style>
