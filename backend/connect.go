@@ -17,3 +17,15 @@ func (h *pluginHandler) connectCall(method string, params json.RawMessage) (any,
 	}
 	return result, nil
 }
+
+func (h *pluginHandler) ksqlCall(method string, params json.RawMessage) (any, *dbxpluginsdk.PluginError) {
+	var req kafkaconn.KsqlRequest
+	if perr := decodeParams(params, &req); perr != nil {
+		return nil, perr
+	}
+	result, err := h.svc.KsqlCall(getContext(), method, req)
+	if err != nil {
+		return nil, bizError(err)
+	}
+	return result, nil
+}

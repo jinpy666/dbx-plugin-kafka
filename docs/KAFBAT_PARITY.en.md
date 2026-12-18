@@ -36,7 +36,7 @@ the other milestones remain in scope for subsequent releases.
 | Built-in key/value SerDes: hex, base64, int32/int64/uint32/uint64, UUID binary, MessagePack, raw Protobuf, embedded Avro, `__consumer_offsets` | Implemented | `serde_test.go` (golden inputs); live run on apache/kafka 4.3.1 incl. `__consumer_offsets` commit and group-metadata records |
 | Protobuf file SerDe (local .proto files) and MirrorMaker 2 internal SerDes | Pending | Codec milestone |
 | Custom Java SerDe JAR compatibility | Pending | Optional managed JVM; v1.5.0 SerDe API fixtures |
-| ksqlDB queries, commands and stream/table browsing | Pending | Integration milestone; real disposable ksqlDB required |
+| ksqlDB queries, commands and stream/table browsing | Implemented | `ksqldb_servers` / `ksqldb_credentials` settings; `kafka/ksql/{servers/list,info,execute,streams/list,tables/list}`; kafbat response tables (`/ksql` entities, `/query` streamed rows with header schema split), push queries cut at maxRows/timeout, single statement only, writes gated (DROP/TERMINATE need allow_delete + typed name) and audited without statement text; ksqlDB tab. Verified against confluentinc/ksqldb-server 0.29.0 + apache/kafka 4.3.1 |
 | Cloud authentication/managed service gaps | Pending | Compare stable-reference providers; local mocks are insufficient for cloud acceptance |
 | Multi-cluster setup, dynamic configuration and file import | Partial via DBX | Compare host connection workflows; no alternate secret store |
 | API documentation and MCP surface | Partial via plugin RPC/MCP | Contract docs maintained; compare reference coverage separately |
