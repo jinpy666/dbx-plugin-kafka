@@ -30,6 +30,7 @@ const TopicsPanel = defineAsyncComponent(() => import("./components/TopicsPanel.
 const GroupsPanel = defineAsyncComponent(() => import("./components/GroupsPanel.vue"));
 const ConnectPanel = defineAsyncComponent(() => import("./components/ConnectPanel.vue"));
 const KsqlPanel = defineAsyncComponent(() => import("./components/KsqlPanel.vue"));
+const MetricsPanel = defineAsyncComponent(() => import("./components/MetricsPanel.vue"));
 const BrokersPanel = defineAsyncComponent(() => import("./components/BrokersPanel.vue"));
 const AclsPanel = defineAsyncComponent(() => import("./components/AclsPanel.vue"));
 const SchemasPanel = defineAsyncComponent(() => import("./components/SchemasPanel.vue"));
@@ -46,7 +47,7 @@ interface ConnectionSummary {
   external_config?: Record<string, unknown>;
 }
 
-type PanelKey = "connect" | "ksql" | "messages" | "stream" | "produce" | "topics" | "groups" | "brokers" | "acls" | "schemas" | "monitor" | "admin";
+type PanelKey = "connect" | "ksql" | "metrics" | "messages" | "stream" | "produce" | "topics" | "groups" | "brokers" | "acls" | "schemas" | "monitor" | "admin";
 
 const hostContext = ref<Record<string, unknown>>({});
 const appearance = ref(resolveAppearance());
@@ -613,6 +614,7 @@ onBeforeUnmount(() => {
         <button type="button" :class="{ 'is-active': activePanel === 'acls' }" @click="openPanel('acls')">{{ t("tabs.acls") }}</button>
         <button type="button" :class="{ 'is-active': activePanel === 'schemas' }" @click="openPanel('schemas')">{{ t("tabs.schemas") }}</button>
         <button type="button" :class="{ 'is-active': activePanel === 'monitor' }" @click="openPanel('monitor')">{{ t("tabs.monitor") }}</button>
+        <button type="button" :class="{ 'is-active': activePanel === 'metrics' }" @click="openPanel('metrics')">{{ t("metrics.title") }}</button>
         <button type="button" :class="{ 'is-active': activePanel === 'admin' }" @click="openPanel('admin')">{{ t("admin.tab") }}</button>
         <span class="tab-spacer" />
         <span v-if="selectedTopic" class="badge" :title="selectedTopic">{{ selectedTopic }}</span>
@@ -703,6 +705,7 @@ onBeforeUnmount(() => {
             @notify="showNotice"
             @topics-changed="loadTopics"
           />
+          <MetricsPanel v-if="hasVisited('metrics')" v-show="activePanel === 'metrics'" @error="showError" @notify="showNotice" />
           <MonitorPanel v-if="hasVisited('monitor')" v-show="activePanel === 'monitor'" @error="showError" @notify="showNotice" @alert="showError" />
           <AuditFeedPanel :items="auditItems" @clear="clearAuditFeed" />
         </main>

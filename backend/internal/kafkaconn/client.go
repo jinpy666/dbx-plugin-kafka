@@ -39,6 +39,7 @@ import (
 type connSecrets struct {
 	ConnectCredentials  map[string]ConnectCredentials
 	KsqlCredentials     map[string]ConnectCredentials
+	MetricsCredentials  map[string]ConnectCredentials
 	SASLPassword        string
 	TLSClientKey        string
 	SRPassword          string
@@ -656,6 +657,12 @@ func NewProfileFromLifecycle(params *lifecycle.Params) (Profile, connSecrets, er
 	}
 	profile.KsqlServers = ksqlServers
 	secrets.KsqlCredentials = ksqlCredentials
+	metricsSettings, metricsCredentials, metricsErr := parseMetricsSettings(params.ConfigString("metrics_config"), params.SecretString("metrics_credentials"))
+	if metricsErr != nil {
+		return Profile{}, connSecrets{}, metricsErr
+	}
+	profile.Metrics = metricsSettings
+	secrets.MetricsCredentials = metricsCredentials
 	rules, masking, maskingErr := parseDataMasking(params.ConfigString("data_masking"))
 	if maskingErr != nil {
 		return Profile{}, connSecrets{}, maskingErr
