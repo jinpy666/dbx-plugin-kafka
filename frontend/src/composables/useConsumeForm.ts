@@ -70,6 +70,7 @@ const FORM_DEFAULTS = {
   keyFilterText: "",
   valueFilterText: "",
   headerFilterText: "",
+  celFilterText: "",
   matchMode: "contains" as MatchMode,
   timestampFrom: "",
   timestampTo: "",
@@ -100,6 +101,8 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
   const keyFilterText = ref(FORM_DEFAULTS.keyFilterText);
   const valueFilterText = ref(FORM_DEFAULTS.valueFilterText);
   const headerFilterText = ref(FORM_DEFAULTS.headerFilterText);
+  /** kafbat-compatible CEL smart filter (backend celFilter). */
+  const celFilterText = ref(FORM_DEFAULTS.celFilterText);
   const matchMode = ref<MatchMode>(FORM_DEFAULTS.matchMode);
   const fieldFilters = ref<FieldFilter[]>([]);
   const timestampFrom = ref(FORM_DEFAULTS.timestampFrom);
@@ -165,6 +168,7 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
     if (keyFilterText.value.trim()) count += 1;
     if (valueFilterText.value.trim()) count += 1;
     if (headerFilterText.value.trim()) count += 1;
+    if (celFilterText.value.trim()) count += 1;
     count += fieldFilters.value.filter((row) => row.enabled && row.value.trim().length > 0).length;
     // 范围解析合法才计数；倒序范围由 uiTimeRangeInvalid 单独告警。
     if (offsetTimeToUnixMs(timestampFrom.value) !== null) count += 1;
@@ -398,6 +402,7 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
     keyFilterText.value = FORM_DEFAULTS.keyFilterText;
     valueFilterText.value = FORM_DEFAULTS.valueFilterText;
     headerFilterText.value = FORM_DEFAULTS.headerFilterText;
+    celFilterText.value = FORM_DEFAULTS.celFilterText;
     matchMode.value = FORM_DEFAULTS.matchMode;
     fieldFilters.value = [];
     timestampFrom.value = FORM_DEFAULTS.timestampFrom;
@@ -447,6 +452,7 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
     if (valueFilterText.value.trim()) params.valueFilter = valueFilterText.value.trim();
     if (headerFilterText.value.trim()) params.headerFilter = headerFilterText.value.trim();
     if (hasTextFilters.value) params.matchMode = matchMode.value;
+    if (celFilterText.value.trim()) params.celFilter = celFilterText.value.trim();
     const enabledFilters = fieldFilters.value.filter((row) => row.enabled && row.value.trim().length > 0);
     if (enabledFilters.length > 0) {
       params.fieldFilters = enabledFilters.map((row) => ({
@@ -525,6 +531,7 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
       keyFilterText.value = params.keyFilter ?? "";
       valueFilterText.value = params.valueFilter ?? "";
       headerFilterText.value = params.headerFilter ?? "";
+      celFilterText.value = params.celFilter ?? "";
       matchMode.value = params.matchMode ?? "contains";
       fieldFilters.value = (params.fieldFilters ?? []).map((row) => ({ ...row, enabled: true }));
       decode.value = params.decode ?? "none";
@@ -573,6 +580,7 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
     keyFilterText,
     valueFilterText,
     headerFilterText,
+    celFilterText,
     matchMode,
     fieldFilters,
     timestampFrom,

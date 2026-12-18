@@ -28,7 +28,8 @@ the other milestones remain in scope for subsequent releases.
 | ACL helper workflows (consumer/producer/streams) and CSV export/sync; client quotas | Implemented | `admin_test.go`; `AdminPanel.spec.ts`; live run with StandardAuthorizer: streams template, CSV dry-run plan/apply, delete gate; quota set/clear |
 | Cluster/broker/topic metrics, Prometheus graphs/store/export | Pending | Observation milestone; optional services required |
 | Message browse/produce/stream/export and existing filters | Existing; reference comparison pending | Existing suites |
-| CEL filters, filter testing and full forward/backward/tailing behavior | Pending | Message milestone |
+| CEL smart filters (kafbat `record` variables, strings/encoders extensions) in consume, export, stream and MCP digest; filter test endpoint; filter error count | Implemented | `cel_filter_test.go`; `CelFilterEditor.spec.ts`; live run on apache/kafka 4.3.1 (consume/export/test, non-JSON value counted as filter error) |
+| Forward/backward/tailing seek parity | Existing; reference comparison pending | Message milestone |
 | Backend masking across browse/stream/export/MCP | Pending | Message milestone; no masked-data bypass permitted |
 | Schema browse/register/compatibility/delete and current codecs | Existing; reference comparison pending | Existing suites |
 | Remaining Schema Registry auth, references and subject strategies | Pending | Schema milestone |

@@ -12,6 +12,7 @@ import { messageFullValueText } from "../lib/messageCodec";
 import { useModalBehavior } from "../lib/modalBehavior";
 import DbxAgGrid from "./DbxAgGrid.vue";
 import MessageDetailDrawer from "./MessageDetailDrawer.vue";
+import CelFilterEditor from "./CelFilterEditor.vue";
 import { kafkaApi, type ConsumeResult, type KafkaMessage, type KafkaTopic, type MatchMode, type OffsetStrategy } from "../lib/api";
 import type { MessageRow } from "../lib/kafkaColumns";
 import { messageCellCopyText, MINIMAL_MESSAGE_FIELDS } from "../lib/kafkaColumns";
@@ -67,6 +68,7 @@ const {
   keyFilterText,
   valueFilterText,
   headerFilterText,
+  celFilterText,
   matchMode,
   fieldFilters,
   timestampFrom,
@@ -768,6 +770,7 @@ watch(() => props.topic, () => void loadPresets(), { immediate: true });
               <p v-if="fieldFilterIssueKey(index)" class="field-filter-error">{{ fieldFilterIssueText(index) }}</p>
             </div>
           </div>
+          <CelFilterEditor v-model="celFilterText" :disabled="filtersDisabled" />
         </div>
       </div>
 
@@ -892,6 +895,7 @@ watch(() => props.topic, () => void loadPresets(), { immediate: true });
           data-testid="retention-badge"
           :title="t('messages.uiRetentionCapped', { matched: result.matched, shown: result.messages.length })"
         >{{ t("messages.uiRetentionBadge") }}</span>
+        <span v-if="result.filterErrors" class="badge badge-warn" data-testid="filter-errors-badge">{{ t("cel.filterErrors", { count: result.filterErrors }) }}</span>
         <span v-if="rowsDropped > 0" class="badge badge-warn" :title="t('messages.uiRowsCapped', { shown: messageRows.length, total: rowsTotal })">
           {{ t("messages.uiRowsCapped", { shown: messageRows.length, total: rowsTotal }) }}
         </span>

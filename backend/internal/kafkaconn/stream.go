@@ -81,6 +81,7 @@ type StreamStatus struct {
 	Paused           bool            `json:"paused"`
 	TotalScanned     int64           `json:"totalScanned"`
 	TotalMatched     int64           `json:"totalMatched"`
+	FilterErrors     int64           `json:"filterErrors,omitempty"`
 	BufferSize       int             `json:"bufferSize"`
 	BufferCapacity   int             `json:"bufferCapacity"`
 	PartitionOffsets map[int32]int64 `json:"partitionOffsets,omitempty"`
@@ -200,6 +201,7 @@ type streamSession struct {
 	partitionOffsets   map[int32]int64
 	totalScanned       int64
 	totalMatched       int64
+	filterErrors       int64
 	paused             bool
 	lastActivityUnixMs int64
 	// lastAttentionUnixMs 客户端关注时间：kafka/stream/status|messages 命中即
@@ -604,6 +606,7 @@ func (r *StreamRegistry) Status(sessionID string) (*StreamStatus, error) {
 		Paused:           session.paused,
 		TotalScanned:     session.totalScanned,
 		TotalMatched:     session.totalMatched,
+		FilterErrors:     session.filterErrors,
 		BufferSize:       session.ring.Len(),
 		BufferCapacity:   session.ring.Cap(),
 		PartitionOffsets: offsets,
@@ -654,6 +657,11 @@ func (r *StreamRegistry) runLoop(session *streamSession) {
 	defer r.Stop(session.sessionID)
 
 	matcher, err := newConsumeTextMatcher(session.req)
+	if err != nil {
+		r.emitError(session, err.Error())
+		return
+	}
+	smartFilter, err := compileCelFilter(session.req.CelFilter)
 	if err != nil {
 		r.emitError(session, err.Error())
 		return
@@ -776,6 +784,18 @@ func (r *StreamRegistry) runLoop(session *streamSession) {
 			}
 			if !fieldFiltersMatch(session.req.FieldFilters, matcher, record, value) {
 				continue
+			}
+			if smartFilter != nil {
+				ensureValueDecoded()
+				ok, filterErr := smartFilter.match(celRecordFromKafka(record, value))
+				if filterErr != nil {
+					session.mu.Lock()
+					session.filterErrors++
+					session.mu.Unlock()
+				}
+				if !ok {
+					continue
+				}
 			}
 			session.mu.Lock()
 			session.totalMatched++
