@@ -21,6 +21,20 @@ export function mockConnect(method: string, input: Record<string, unknown>): unk
   };
   switch (method) {
     case "kafka/connect/clusters/list": return { clusters: [{ name: "local", url: "http://localhost:8083", auth: "none" }] };
+    case "kafka/connect/overview": {
+      const rows = [...connectors.values()].map(row => ({
+        ...structuredClone(row), connectorClass: configurations.get(row.name)?.["connector.class"], cluster: "local",
+        tasksCount: row.tasks.length, failedTasksCount: row.tasks.filter(task => task.state === "FAILED").length,
+      }));
+      return {
+        clusters: [{
+          name: "local", url: "http://localhost:8083", version: "4.3.1", commit: "fixture", kafkaClusterId: "fixture",
+          connectorsCount: rows.length, failedConnectorsCount: rows.filter(row => row.state === "FAILED").length,
+          tasksCount: rows.reduce((sum, row) => sum + row.tasksCount, 0), failedTasksCount: rows.reduce((sum, row) => sum + row.failedTasksCount, 0),
+        }],
+        connectors: rows,
+      };
+    }
     case "kafka/connect/test": return { version: "4.3.1", commit: "fixture", kafkaClusterId: "fixture" };
     case "kafka/connect/connectors/list": return { connectors: structuredClone([...connectors.values()]) };
     case "kafka/connect/connectors/get": return { connector: structuredClone(requireConnector()) };

@@ -15,7 +15,17 @@ beforeEach(() => {
   invoke.mockReset();
   invoke.mockImplementation(async (method: string) => {
     switch (method) {
-      case "kafka/connect/clusters/list": return { clusters: [{ name: "local", url: "http://localhost:8083" }] };
+      case "kafka/connect/clusters/list": return { clusters: [{ name: "local", url: "http://localhost:8083" }, { name: "dr", url: "http://dr:8083" }] };
+      case "kafka/connect/overview": return {
+        clusters: [
+          { name: "dr", url: "http://dr:8083", connectorsCount: 0, failedConnectorsCount: 0, tasksCount: 0, failedTasksCount: 0, error: "Kafka Connect authentication failed (HTTP 401)" },
+          { name: "local", url: "http://localhost:8083", version: "4.3.1", connectorsCount: 2, failedConnectorsCount: 1, tasksCount: 1, failedTasksCount: 1 },
+        ],
+        connectors: [
+          { ...row, cluster: "local", connectorClass: "org.apache.kafka.connect.file.FileStreamSinkConnector", tasksCount: 1, failedTasksCount: 1 },
+          { name: "audit-source", type: "source", state: "RUNNING", tasks: [], topics: ["audit"], cluster: "local", connectorClass: "io.example.AuditSource", tasksCount: 0, failedTasksCount: 0 },
+        ],
+      };
       case "kafka/connect/connectors/list": return { connectors: [row, { name: "broken", tasks: [], topics: [], error: "Kafka Connect access denied (HTTP 403)" }] };
       case "kafka/connect/config/get": return { config: { "connector.class": "FileSink", password: "[REDACTED]", topics: "orders" }, sensitiveKeys: ["password"] };
       case "kafka/connect/plugins/list": return { plugins: [{ class: "FileSink", type: "sink", version: "1" }] };
@@ -82,6 +92,26 @@ describe("Kafka Connect", () => {
   it("filters related connectors by topic", async () => {
     const panel = mountPanel(true, true, "orders"); await flushPromises();
     expect(panel.findAll(".connector-name")).toHaveLength(1);
+    panel.unmount();
+  });
+
+  it("shows the all-clusters overview, searches by class and jumps to the connector's cluster", async () => {
+    const panel = mountPanel(); await flushPromises();
+    await panel.find("select").setValue("*"); await flushPromises();
+    expect(invoke).toHaveBeenCalledWith("kafka/connect/overview", { connectionId: "test" });
+    const overview = panel.find(".connect-overview");
+    expect(overview.text()).toContain("4.3.1");
+    expect(overview.text()).toContain("Unreachable: Kafka Connect authentication failed (HTTP 401)");
+    expect(panel.find("[data-action=create]").attributes("disabled")).toBeDefined();
+    await panel.find("input").setValue("auditsource"); await flushPromises();
+    expect(panel.findAll(".connect-scroll .connector-name").map(button => button.text())).toEqual(["audit-source"]);
+    await panel.find("input").setValue(""); await flushPromises();
+    await panel.findAll(".sort-button").find(button => button.text().startsWith("Type"))!.trigger("click");
+    expect(panel.findAll(".connect-scroll .connector-name").map(button => button.text())).toEqual(["orders-sink", "audit-source"]);
+    await panel.findAll(".connector-name").find(button => button.text() === "orders-sink")!.trigger("click"); await flushPromises();
+    expect((panel.find("select").element as HTMLSelectElement).value).toBe("local");
+    expect(invoke).toHaveBeenCalledWith("kafka/connect/connectors/list", { connectionId: "test", cluster: "local" });
+    expect(panel.find(".connect-details h3").text()).toBe("orders-sink");
     panel.unmount();
   });
 });
