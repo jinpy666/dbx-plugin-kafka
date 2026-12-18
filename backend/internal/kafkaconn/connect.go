@@ -84,52 +84,73 @@ type ConnectConnector struct {
 }
 
 type connectClient struct {
+	label       string
 	cluster     ConnectCluster
 	credentials ConnectCredentials
 	http        *http.Client
 }
 
-type connectHTTPError struct{ status int }
+type connectHTTPError struct {
+	label  string
+	status int
+}
 
 func (e *connectHTTPError) Error() string {
+	label := e.label
+	if label == "" {
+		label = connectSpec.label
+	}
 	switch e.status {
 	case 401:
-		return "Kafka Connect authentication failed (HTTP 401)"
+		return label + " authentication failed (HTTP 401)"
 	case 403:
-		return "Kafka Connect access denied (HTTP 403)"
+		return label + " access denied (HTTP 403)"
 	case 404:
-		return "Kafka Connect resource or endpoint not found (HTTP 404)"
+		return label + " resource or endpoint not found (HTTP 404)"
 	case 409:
-		return "Kafka Connect operation conflicts with the current connector state (HTTP 409)"
+		return label + " operation conflicts with the current connector state (HTTP 409)"
 	default:
-		return fmt.Sprintf("Kafka Connect request failed (HTTP %d)", e.status)
+		return fmt.Sprintf("%s request failed (HTTP %d)", label, e.status)
 	}
 }
 
 var connectNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 var connectSensitiveKey = regexp.MustCompile(`(?i)password|passwd|secret|token|credential|jaas|private[._-]?key|connection[._-]?url`)
 
+// httpServiceSpec names an HTTP service (Kafka Connect, ksqlDB) whose
+// settings share the {name,url,auth} list + credential-map shape.
+type httpServiceSpec struct {
+	label, listKey, credentialsKey, item, items string
+}
+
+var connectSpec = httpServiceSpec{"Kafka Connect", "connect_clusters", "connect_credentials", "cluster", "clusters"}
+
 func parseConnectSettings(raw, rawSecrets string) ([]ConnectCluster, map[string]ConnectCredentials, error) {
+	return parseHTTPServiceSettings(connectSpec, raw, rawSecrets)
+}
+
+func parseHTTPServiceSettings(spec httpServiceSpec, raw, rawSecrets string) ([]ConnectCluster, map[string]ConnectCredentials, error) {
+	label := spec.label
 	clusters := []ConnectCluster{}
 	credentials := map[string]ConnectCredentials{}
 	invalid := func(message string) ([]ConnectCluster, map[string]ConnectCredentials, error) {
 		return nil, nil, &InvalidParamsError{Msg: message}
 	}
 	if len(raw) > 256<<10 || len(rawSecrets) > 1<<20 {
-		return invalid("Kafka Connect configuration is too large")
+		return invalid(label + " configuration is too large")
 	}
 	if strings.TrimSpace(raw) != "" {
 		d := json.NewDecoder(strings.NewReader(raw))
 		d.DisallowUnknownFields()
 		if err := d.Decode(&clusters); err != nil {
-			return invalid("connect_clusters must be a JSON array of {name,url,auth}")
+			return invalid(spec.listKey + " must be a JSON array of {name,url,auth}")
 		}
 		if d.Decode(new(any)) != io.EOF {
-			return invalid("connect_clusters must contain one JSON value")
+			return invalid(spec.listKey + " must contain one JSON value")
 		}
 	}
 	if len(clusters) > 16 {
-		return invalid("At most 16 Kafka Connect clusters are allowed per connection")
+		return invalid("At most 16 " + label + " " + spec.items + " are allowed per connection")
 	}
 	seen := map[string]bool{}
 	for i := range clusters {
@@ -137,44 +158,44 @@ func parseConnectSettings(raw, rawSecrets string) ([]ConnectCluster, map[string]
 		c.Name = strings.TrimSpace(c.Name)
 		c.URL = strings.TrimRight(strings.TrimSpace(c.URL), "/")
 		if !connectNamePattern.MatchString(c.Name) || seen[c.Name] {
-			return invalid("Kafka Connect cluster names must be unique and use letters, digits, dots, underscores or hyphens")
+			return invalid(label + " " + spec.item + " names must be unique and use letters, digits, dots, underscores or hyphens")
 		}
 		seen[c.Name] = true
 		u, err := url.Parse(c.URL)
 		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(c.URL) > 2048 || strings.Contains(u.Path, "..") {
-			return invalid("Kafka Connect URLs must be HTTP(S) URLs without credentials, query, fragment or traversal")
+			return invalid(label + " URLs must be HTTP(S) URLs without credentials, query, fragment or traversal")
 		}
 		if c.Auth == "" {
 			c.Auth = "none"
 		}
 		if c.Auth != "none" && c.Auth != "basic" && c.Auth != "bearer" {
-			return invalid("Kafka Connect auth must be none, basic or bearer")
+			return invalid(label + " auth must be none, basic or bearer")
 		}
 	}
 	if strings.TrimSpace(rawSecrets) != "" {
 		d := json.NewDecoder(strings.NewReader(rawSecrets))
 		d.DisallowUnknownFields()
 		if err := d.Decode(&credentials); err != nil || d.Decode(new(any)) != io.EOF {
-			return invalid("connect_credentials must be a JSON object keyed by cluster name")
+			return invalid(spec.credentialsKey + " must be a JSON object keyed by " + spec.item + " name")
 		}
 	}
 	for name := range credentials {
 		if !seen[name] {
-			return invalid("connect_credentials contains an unknown cluster name")
+			return invalid(spec.credentialsKey + " contains an unknown " + spec.item + " name")
 		}
 	}
 	for _, c := range clusters {
 		secret := credentials[c.Name]
 		if c.Auth == "basic" && (secret.Username == "" || secret.Password == "") {
-			return invalid("Kafka Connect basic authentication requires username and password in connect_credentials")
+			return invalid(label + " basic authentication requires username and password in " + spec.credentialsKey)
 		}
 		if c.Auth == "bearer" && (secret.BearerToken == "" || strings.ContainsAny(secret.BearerToken, "\r\n")) {
-			return invalid("Kafka Connect bearer authentication requires a valid token in connect_credentials")
+			return invalid(label + " bearer authentication requires a valid token in " + spec.credentialsKey)
 		}
 		if (secret.TLSClientCert == "") != (secret.TLSClientKey == "") {
-			return invalid("Kafka Connect mTLS requires both tlsClientCert and tlsClientKey")
+			return invalid(label + " mTLS requires both tlsClientCert and tlsClientKey")
 		}
-		client, err := newConnectClient(c, secret)
+		client, err := newServiceClient(label, c, secret)
 		if err != nil {
 			return invalid(err.Error())
 		}
@@ -184,34 +205,38 @@ func parseConnectSettings(raw, rawSecrets string) ([]ConnectCluster, map[string]
 }
 
 func newConnectClient(cluster ConnectCluster, credentials ConnectCredentials) (*connectClient, error) {
+	return newServiceClient(connectSpec.label, cluster, credentials)
+}
+
+func newServiceClient(label string, cluster ConnectCluster, credentials ConnectCredentials) (*connectClient, error) {
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	if credentials.TLSCACert != "" {
 		pool, err := x509.SystemCertPool()
 		if err != nil {
 			pool = x509.NewCertPool()
 		}
-		material, err := readTLSMaterial(credentials.TLSCACert, "Kafka Connect tlsCaCert")
+		material, err := readTLSMaterial(credentials.TLSCACert, label+" tlsCaCert")
 		if err != nil {
 			return nil, err
 		}
 		if !pool.AppendCertsFromPEM(material) {
-			return nil, errors.New("Kafka Connect tlsCaCert must contain valid PEM certificates")
+			return nil, errors.New(label + " tlsCaCert must contain valid PEM certificates")
 		}
 		tlsConfig.RootCAs = pool
 	}
 	if credentials.TLSClientCert != "" {
-		certPEM, err := readTLSMaterial(credentials.TLSClientCert, "Kafka Connect tlsClientCert")
+		certPEM, err := readTLSMaterial(credentials.TLSClientCert, label+" tlsClientCert")
 		if err != nil {
 			return nil, err
 		}
-		keyPEM, err := readTLSMaterial(credentials.TLSClientKey, "Kafka Connect tlsClientKey")
+		keyPEM, err := readTLSMaterial(credentials.TLSClientKey, label+" tlsClientKey")
 		if err != nil {
 			return nil, err
 		}
 		defer clear(keyPEM)
 		cert, err := tls.X509KeyPair(certPEM, keyPEM)
 		if err != nil {
-			return nil, errors.New("Kafka Connect mTLS certificate/key are invalid")
+			return nil, errors.New(label + " mTLS certificate/key are invalid")
 		}
 		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
@@ -220,7 +245,7 @@ func newConnectClient(cluster ConnectCluster, credentials ConnectCredentials) (*
 	transport.Proxy = nil
 	transport.TLSClientConfig = tlsConfig
 	transport.MaxConnsPerHost = 8
-	return &connectClient{cluster, credentials, &http.Client{
+	return &connectClient{label, cluster, credentials, &http.Client{
 		Transport: transport, Timeout: adminTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
@@ -233,12 +258,12 @@ func (c *connectClient) request(ctx context.Context, method, path string, body, 
 	if body != nil {
 		data, err = json.Marshal(body)
 		if err != nil || len(data) > connectBodyLimit {
-			return &InvalidParamsError{Msg: "Kafka Connect request is invalid or too large"}
+			return &InvalidParamsError{Msg: c.label + " request is invalid or too large"}
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.cluster.URL+path, bytes.NewReader(data))
 	if err != nil {
-		return errors.New("Kafka Connect request could not be constructed")
+		return errors.New(c.label + " request could not be constructed")
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
@@ -253,23 +278,23 @@ func (c *connectClient) request(ctx context.Context, method, path string, body, 
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return errors.New("Kafka Connect request cancelled or timed out")
+			return errors.New(c.label + " request cancelled or timed out")
 		}
-		return errors.New("Kafka Connect connection failed; check network, TLS and endpoint settings")
+		return errors.New(c.label + " connection failed; check network, TLS and endpoint settings")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &connectHTTPError{resp.StatusCode}
+		return &connectHTTPError{c.label, resp.StatusCode}
 	}
 	if out == nil {
 		return nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, connectBodyLimit+1))
 	if err != nil || len(raw) > connectBodyLimit {
-		return errors.New("Kafka Connect response is unreadable or exceeds 4 MiB")
+		return errors.New(c.label + " response is unreadable or exceeds 4 MiB")
 	}
 	if err = json.Unmarshal(raw, out); err != nil {
-		return errors.New("Kafka Connect returned invalid JSON")
+		return errors.New(c.label + " returned invalid JSON")
 	}
 	return nil
 }

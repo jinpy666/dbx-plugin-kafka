@@ -9,7 +9,7 @@
 import { computed, ref, watch } from "vue";
 import { t } from "../lib/i18n";
 import { MSG_FILTERS_KEY, MSG_FORM_OPEN_KEY, pluginStore } from "../lib/pluginStore";
-import { kafkaApi, type ConsumeParams, type DecodeMode, type Decompression, type FieldFilter, type IsolationLevel, type MatchMode, type OffsetStrategy, type SchemaAttach, type SchemaFormat, type SchemaSubject } from "../lib/api";
+import { kafkaApi, type ConsumeParams, type DecodeMode, type Decompression, type SerdeName, type FieldFilter, type IsolationLevel, type MatchMode, type OffsetStrategy, type SchemaAttach, type SchemaFormat, type SchemaSubject } from "../lib/api";
 import {
   fieldFilterIssue,
   isRangeReversed,
@@ -78,6 +78,8 @@ const FORM_DEFAULTS = {
   offsetTo: "",
   decode: "none" as DecodeMode,
   decompression: "none" as Decompression,
+  keySerde: "string" as SerdeName,
+  valueSerde: "string" as SerdeName,
   // schemaEnabled 不设固定默认值：由连接是否配置 Confluent SR 决定（srAutoMount）。
   schemaSubject: "",
   schemaVersionText: "",
@@ -111,6 +113,8 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
   const offsetTo = ref(FORM_DEFAULTS.offsetTo);
   const decode = ref<DecodeMode>(FORM_DEFAULTS.decode);
   const decompression = ref<Decompression>(FORM_DEFAULTS.decompression);
+  const keySerde = ref<SerdeName>(FORM_DEFAULTS.keySerde);
+  const valueSerde = ref<SerdeName>(FORM_DEFAULTS.valueSerde);
 
   const presets = ref<Array<{ id: string; name: string }>>([]);
   const presetName = ref("");
@@ -156,9 +160,10 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
     offset: "messages.strategyOffset",
   };
   const strategyLabel = computed(() => t(STRATEGY_LABEL_KEYS[offsetStrategy.value]));
-  const decodeLabel = computed(() =>
-    decompression.value !== "none" ? `${decode.value} · ${decompression.value}` : decode.value === "none" ? t("messages.formatRaw") : decode.value,
-  );
+  const decodeLabel = computed(() => {
+    const base = decompression.value !== "none" ? `${decode.value} · ${decompression.value}` : decode.value === "none" ? t("messages.formatRaw") : decode.value;
+    return valueSerde.value !== "string" ? `${base} · ${valueSerde.value}` : base;
+  });
   // 生效过滤条件数：三+1 通道文本非空 + 启用且有值的 fieldFilters 行 + 时间/
   // offset 范围有值（对齐后端 hasConsumeFilter：范围同样是过滤、与 commit 互斥，
   // 此前不计导致 commit+时间范围前端放行、后端 -32000 拒绝，badge 亦漏计）。
@@ -411,6 +416,8 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
     offsetTo.value = FORM_DEFAULTS.offsetTo;
     decode.value = FORM_DEFAULTS.decode;
     decompression.value = FORM_DEFAULTS.decompression;
+    keySerde.value = FORM_DEFAULTS.keySerde;
+    valueSerde.value = FORM_DEFAULTS.valueSerde;
     schemaEnabled.value = srAutoMount.value; // 挂载开关按连接的 SR 配置，而非固定默认
     schemaSubject.value = FORM_DEFAULTS.schemaSubject;
     schemaVersionText.value = FORM_DEFAULTS.schemaVersionText;
@@ -437,6 +444,9 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
     };
     const schema = buildSchemaAttach();
     if (schema) params.schema = schema;
+    if (keySerde.value !== "string") params.keySerde = keySerde.value;
+    // valueSerde and Schema Registry decoding are exclusive (backend rejects both).
+    if (valueSerde.value !== "string" && !schema) params.valueSerde = valueSerde.value;
     if (groupId.value.trim() && partitions.length === 0) params.groupId = groupId.value.trim();
     if (partitions.length > 0 && !params.groupId) params.partitions = partitions;
     if (offsetStrategy.value === "offset" && Object.keys(partitionOffsets).length > 0) {
@@ -536,6 +546,8 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
       fieldFilters.value = (params.fieldFilters ?? []).map((row) => ({ ...row, enabled: true }));
       decode.value = params.decode ?? "none";
       decompression.value = params.decompression ?? "none";
+      keySerde.value = params.keySerde ?? "string";
+      valueSerde.value = params.valueSerde ?? "string";
       // 时间/offset 范围过滤与 buildParams 保存侧对称（评审 M1：漏回填会让
       // 重放查询静默丢掉范围条件）。timestamp 存档为 unix ms → 还原
       // datetime-local 显示；offset 存档为 number → 文本框回填。
@@ -589,6 +601,8 @@ export function useConsumeForm(options: UseConsumeFormOptions) {
     offsetTo,
     decode,
     decompression,
+    keySerde,
+    valueSerde,
     // 摘要条
     formOpen,
     toggleFormOpen,

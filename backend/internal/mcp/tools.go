@@ -118,6 +118,8 @@ func allToolDefinitions() []map[string]any {
 				"keyFilter":        map[string]any{"type": "string", "description": "Key channel filter"},
 				"valueFilter":      map[string]any{"type": "string", "description": "Value channel filter"},
 				"headerFilter":     map[string]any{"type": "string", "description": "Header channel filter"},
+				"keySerde":         map[string]any{"type": "string", "enum": []string{"string", "hex", "base64", "int32", "int64", "uint32", "uint64", "uuid", "msgpack", "protobuf-raw", "avro-embedded", "consumer-offsets"}, "description": "Built-in key SerDe (kafbat): how key bytes are shown (default string)"},
+				"valueSerde":       map[string]any{"type": "string", "enum": []string{"string", "hex", "base64", "int32", "int64", "uint32", "uint64", "uuid", "msgpack", "protobuf-raw", "avro-embedded", "consumer-offsets"}, "description": "Built-in value SerDe (kafbat), applied after decode/decompression; not combinable with schema decoding"},
 				"celFilter":        map[string]any{"type": "string", "description": "kafbat-compatible CEL smart filter over `record` (partition, offset, timestampMs, key, value, keyAsText, valueAsText, headers), e.g. record.value.status == \"FAILED\""},
 				"matchMode":        map[string]any{"type": "string", "enum": []string{"contains", "prefix", "exact", "regex"}, "description": "Filter match mode (default contains)"},
 				"groupId":          map[string]any{"type": "string", "description": "Consumer group id — offsetStrategy=committed starts from the group's committed offsets (mutually exclusive with partitions/partitionOffsets)"},
