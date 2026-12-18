@@ -22,9 +22,9 @@ the other milestones remain in scope for subsequent releases.
 | Connector/topic/group navigation | Implemented | `ConnectPanel.spec.ts`; browser walkthrough |
 | Read-only, destructive confirmation, redaction/audit | Implemented | `connect_test.go`; `ConnectPanel.spec.ts`; `smoke_connect.py` C6 |
 | Topic/broker/group/config/ACL inspection and baseline mutations | Existing; reference comparison pending | Existing suites; check reference behaviors before claiming parity |
-| Topic clone/recreate, replication/reassignment and log-directory operations | Pending | Admin milestone |
-| Consumer offset deletion, active producer view and topic analysis | Pending | Admin/observation milestones |
-| ACL helper workflows and CSV sync; client quotas | Pending | Admin milestone |
+| Cluster stats, topic clone/recreate, replication-factor change and log-directory listing/move; broker config alter/reset | Implemented | `admin_test.go`; `AdminPanel.spec.ts`; live 3-broker KRaft (apache/kafka 4.3.1) run: RF 1→3 reassignment, replica moved between log dirs, recreate with confirm guard |
+| Consumer group lag overview, topic → consumers, offset deletion, active producer view and topic analysis | Implemented | `admin_test.go`; `AdminPanel.spec.ts`; live run: lag 400 → offsets deleted, idempotent producer listed, 500-message analysis completed |
+| ACL helper workflows (consumer/producer/streams) and CSV export/sync; client quotas | Implemented | `admin_test.go`; `AdminPanel.spec.ts`; live run with StandardAuthorizer: streams template, CSV dry-run plan/apply, delete gate; quota set/clear |
 | Cluster/broker/topic metrics, Prometheus graphs/store/export | Pending | Observation milestone; optional services required |
 | Message browse/produce/stream/export and existing filters | Existing; reference comparison pending | Existing suites |
 | CEL filters, filter testing and full forward/backward/tailing behavior | Pending | Message milestone |
