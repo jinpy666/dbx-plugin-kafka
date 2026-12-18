@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -243,7 +244,148 @@ func avroEmbeddedToJSON(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return reader.Codec().TextualFromNative(nil, record)
+	text, err := reader.Codec().TextualFromNative(nil, record)
+	if err != nil {
+		return nil, err
+	}
+	// goavro writes record fields in map order; restore the schema order so
+	// the output is stable (kafbat/Jackson keep declaration order).
+	var schema any
+	if err := json.Unmarshal([]byte(reader.Codec().Schema()), &schema); err != nil {
+		return text, nil
+	}
+	var out bytes.Buffer
+	if err := writeAvroOrdered(&out, schema, text, map[string]any{}); err != nil {
+		return text, nil
+	}
+	return out.Bytes(), nil
+}
+
+// writeAvroOrdered re-emits Avro textual JSON following the schema: record
+// fields in declaration order, union branches and named types resolved.
+func writeAvroOrdered(out *bytes.Buffer, schema any, value json.RawMessage, named map[string]any) error {
+	switch sc := schema.(type) {
+	case string:
+		ref, ok := named[sc]
+		if !ok { // inline records inherit the enclosing namespace
+			ref, ok = named[sc[strings.LastIndex(sc, ".")+1:]]
+		}
+		if ok {
+			return writeAvroOrdered(out, ref, value, named)
+		}
+	case []any: // union: {"branch": value} or null
+		var wrapped map[string]json.RawMessage
+		if json.Unmarshal(value, &wrapped) == nil && len(wrapped) == 1 {
+			for branch, inner := range wrapped {
+				for _, candidate := range sc {
+					if name := avroTypeName(candidate); name == branch || strings.HasSuffix(branch, "."+name) {
+						out.WriteString("{")
+						key, _ := json.Marshal(branch)
+						out.Write(key)
+						out.WriteString(":")
+						if err := writeAvroOrdered(out, candidate, inner, named); err != nil {
+							return err
+						}
+						out.WriteString("}")
+						return nil
+					}
+				}
+			}
+		}
+	case map[string]any:
+		kind, _ := sc["type"].(string)
+		if name, ok := sc["name"].(string); ok && (kind == "record" || kind == "error" || kind == "enum" || kind == "fixed") {
+			named[name] = sc
+			if ns, ok := sc["namespace"].(string); ok && ns != "" && !strings.Contains(name, ".") {
+				named[ns+"."+name] = sc
+			}
+		}
+		switch kind {
+		case "record", "error":
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(value, &fields); err != nil {
+				return err
+			}
+			list, _ := sc["fields"].([]any)
+			out.WriteString("{")
+			for i, raw := range list {
+				field, _ := raw.(map[string]any)
+				name, _ := field["name"].(string)
+				if i > 0 {
+					out.WriteString(",")
+				}
+				key, _ := json.Marshal(name)
+				out.Write(key)
+				out.WriteString(":")
+				if err := writeAvroOrdered(out, field["type"], fields[name], named); err != nil {
+					return err
+				}
+			}
+			out.WriteString("}")
+			return nil
+		case "array":
+			var items []json.RawMessage
+			if err := json.Unmarshal(value, &items); err != nil {
+				return err
+			}
+			out.WriteString("[")
+			for i, item := range items {
+				if i > 0 {
+					out.WriteString(",")
+				}
+				if err := writeAvroOrdered(out, sc["items"], item, named); err != nil {
+					return err
+				}
+			}
+			out.WriteString("]")
+			return nil
+		case "map":
+			var entries map[string]json.RawMessage
+			if err := json.Unmarshal(value, &entries); err != nil {
+				return err
+			}
+			keys := make([]string, 0, len(entries))
+			for k := range entries {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			out.WriteString("{")
+			for i, k := range keys {
+				if i > 0 {
+					out.WriteString(",")
+				}
+				key, _ := json.Marshal(k)
+				out.Write(key)
+				out.WriteString(":")
+				if err := writeAvroOrdered(out, sc["values"], entries[k], named); err != nil {
+					return err
+				}
+			}
+			out.WriteString("}")
+			return nil
+		}
+	}
+	out.Write(value)
+	return nil
+}
+
+// avroTypeName is the branch key goavro uses for a union member.
+func avroTypeName(schema any) string {
+	switch sc := schema.(type) {
+	case string:
+		return sc
+	case map[string]any:
+		name, _ := sc["name"].(string)
+		if ns, ok := sc["namespace"].(string); ok && ns != "" && name != "" && !strings.Contains(name, ".") {
+			return ns + "." + name
+		}
+		if name != "" {
+			return name
+		}
+		kind, _ := sc["type"].(string)
+		return kind
+	}
+	return ""
 }
 
 // --- MessagePack ---
