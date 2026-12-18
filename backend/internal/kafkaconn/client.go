@@ -649,6 +649,11 @@ func NewProfileFromLifecycle(params *lifecycle.Params) (Profile, connSecrets, er
 	}
 	profile.ConnectClusters = clusters
 	secrets.ConnectCredentials = credentials
+	rules, masking, maskingErr := parseDataMasking(params.ConfigString("data_masking"))
+	if maskingErr != nil {
+		return Profile{}, connSecrets{}, maskingErr
+	}
+	profile.DataMasking, profile.masking = rules, masking
 	profile = NormalizeProfile(profile)
 	if err := profile.Validate(); err != nil {
 		return Profile{}, connSecrets{}, err

@@ -176,6 +176,8 @@ type ConsumeResult struct {
 	// FilterErrors counts records whose celFilter evaluation failed (kafbat
 	// filterApplyErrors); they are treated as non-matching.
 	FilterErrors int `json:"filterErrors,omitempty"`
+	// Masked reports that the connection's data masking applied to this topic.
+	Masked bool `json:"masked,omitempty"`
 	// TimedOut 标记扫描窗口（timeoutMs）到点退出：hasMore 为真可能只是超时
 	// 而非「还有更多」——调用方（UI/MCP）据此给出可行动提示而非静默空结果。
 	TimedOut bool `json:"timedOut,omitempty"`
@@ -253,6 +255,8 @@ type ExportResult struct {
 	// FilterErrors counts records whose celFilter evaluation failed (kafbat
 	// filterApplyErrors); they are treated as non-matching.
 	FilterErrors int `json:"filterErrors,omitempty"`
+	// Masked reports that the connection's data masking applied to this topic.
+	Masked bool `json:"masked,omitempty"`
 }
 
 // Produce 实现 kafka/messages/produce（批量 ≤1000 / headers / 压缩 / 指定分区；
@@ -440,6 +444,7 @@ func (s *Service) Consume(ctx context.Context, params ConsumeParams) (*ConsumeRe
 		NextPartitionOffsets: result.nextPartitionOffsets,
 		RetentionTruncated:   result.retentionTruncated,
 		FilterErrors:         result.filterErrors,
+		Masked:               result.masked,
 		TimedOut:             result.timedOut,
 		Cancelled:            result.cancelled,
 	}, nil
@@ -480,6 +485,7 @@ func (s *Service) Export(ctx context.Context, req ExportRequest) (*ExportResult,
 		HasMore:            result.hasMore,
 		RetentionTruncated: result.retentionTruncated,
 		FilterErrors:       result.filterErrors,
+		Masked:             result.masked,
 	}, nil
 }
 
@@ -494,6 +500,7 @@ type consumeResult struct {
 	cancelled            bool
 	retentionTruncated   bool
 	filterErrors         int
+	masked               bool
 	nextPartitionOffsets map[int32]int64
 }
 
@@ -576,6 +583,8 @@ func (s *Service) consumeMessages(ctx context.Context, params ConsumeParams) (co
 	// 消费路径漏检——read_only 连接可经本路径为消费组提交 offset 且不留
 	// 审计。未连接连接按 profileOf 只读兜底拒绝。
 	profile := s.profileOf(params.ConnectionID)
+	masker := profile.masking.forTopic(topic)
+	result.masked = masker != nil
 	if params.Commit && profile.ReadOnly {
 		s.emitAudit(params.ConnectionID, "messages-consume-commit", topic, "blocked", "read-only profile")
 		return result, errf("kafka profile %q is read-only; commit is blocked", profile.Name)
@@ -759,9 +768,6 @@ func (s *Service) consumeMessages(ctx context.Context, params ConsumeParams) (co
 				observed[record.Partition] = struct{}{}
 			}
 			nextPartitionOffset(nextPartitionOffsets, record)
-			if !recordMatches(params, matcher, record) {
-				continue
-			}
 			// 字段过滤需要解码 value 时惰性解码。
 			value := record.Value
 			decoded := false
@@ -790,6 +796,22 @@ func (s *Service) consumeMessages(ctx context.Context, params ConsumeParams) (co
 					info.Subject = firstNonEmpty(info.Subject, trimSpace(params.Schema.Subject))
 					recordSchemaInfo = &info
 				}
+			}
+			// Masking runs before every filter so filters can't probe masked data.
+			if masker != nil {
+				masked := *record
+				if masker.masksKey() {
+					masked.Key = masker.maskKey(record.Key)
+				}
+				if masker.masksValue() && record.Value != nil {
+					ensureValueDecoded()
+					value = masker.maskValue(value)
+					masked.Value = value
+				}
+				record = &masked
+			}
+			if !recordMatches(params, matcher, record) {
+				continue
 			}
 			if fieldFiltersNeedValue(params.FieldFilters) {
 				ensureValueDecoded()
