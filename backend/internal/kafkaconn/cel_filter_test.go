@@ -9,7 +9,6 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-
 func TestCelFilterKafbatScripts(t *testing.T) {
 	sample := celRecord{
 		Partition: 2, Offset: 42, TimestampMs: 1700000000000,
@@ -34,7 +33,7 @@ func TestCelFilterKafbatScripts(t *testing.T) {
 		{`record.timestampMs > 1600000000000`, true},
 		{`record.valueAsText.contains("FAILED")`, true},
 		{`record.valueAsText.lowerAscii().contains("failed")`, true}, // strings extension
-		{`base64.encode(b"hi") == "aGk="`, true},                    // encoders extension
+		{`base64.encode(b"hi") == "aGk="`, true},                     // encoders extension
 	}
 	for _, tc := range cases {
 		filter, err := compileCelFilter(tc.script)
