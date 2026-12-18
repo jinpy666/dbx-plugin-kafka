@@ -284,6 +284,22 @@ describe("MessagesPanel", () => {
     expect((wrapper.emitted("error") ?? []).every(([message]) => message === "")).toBe(true);
   });
 
+  it("shows masking and smart-filter error badges from the consume result", async () => {
+    invokeMock.mockReset();
+    invokeMock.mockImplementation(async (method: string) => {
+      if (method === "kafka/presets/list") return { presets: [] };
+      if (method === "kafka/messages/consume") return { ...consumeResult("order-events", 1), masked: true, filterErrors: 3 };
+      throw new Error(`unhandled method: ${method}`);
+    });
+    (window as unknown as { dbxPlugin: unknown }).dbxPlugin = { invoke: invokeMock };
+    const wrapper = mountPanel({ topic: "order-events" });
+    await flushPromises();
+    await wrapper.find('[data-testid="consume-run"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="masked-badge"]').text()).toBe(t("messages.dataMasked"));
+    expect(wrapper.find('[data-testid="filter-errors-badge"]').text()).toBe(t("cel.filterErrors", { count: 3 }));
+  });
+
   // 停止按钮（在途消费取消）：在途时出现停止钮，点击后按 consumeId 请求后端
   // 提前中断；原请求返回的取消部分结果（cancelled=true）照常落地并显示
   // 「已停止」徽标（优先于超时徽标），停止钮随 consuming 复位消失。

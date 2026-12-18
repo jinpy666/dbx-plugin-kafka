@@ -30,7 +30,7 @@ the other milestones remain in scope for subsequent releases.
 | Message browse/produce/stream/export and existing filters | Existing; reference comparison pending | Existing suites |
 | CEL smart filters (kafbat `record` variables, strings/encoders extensions) in consume, export, stream and MCP digest; filter test endpoint; filter error count | Implemented | `cel_filter_test.go`; `CelFilterEditor.spec.ts`; live run on apache/kafka 4.3.1 (consume/export/test, non-JSON value counted as filter error) |
 | Forward/backward/tailing seek parity | Existing; reference comparison pending | Message milestone |
-| Backend masking across browse/stream/export/MCP | Pending | Message milestone; no masked-data bypass permitted |
+| Backend masking across browse/stream/export/MCP (kafbat MASK/REPLACE/REMOVE rules, applied before every filter) | Implemented | `masking_test.go` (kafbat policy cases); live run on apache/kafka 4.3.1: masked key/value in consume, export and stream, text/key/CEL/field filters cannot match masked content, invalid config rejected at connect |
 | Schema browse/register/compatibility/delete and current codecs | Existing; reference comparison pending | Existing suites |
 | Remaining Schema Registry auth, references and subject strategies | Pending | Schema milestone |
 | Built-in numeric/UUID/MessagePack, raw/file Protobuf and internal/MM2 SerDes | Pending | Codec milestone; golden input/output comparison |
