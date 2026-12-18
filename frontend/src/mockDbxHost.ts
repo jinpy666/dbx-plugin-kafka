@@ -1,5 +1,6 @@
 import { mockConnect } from "./lib/mockConnect";
 import { KSQL_READ_KEYWORDS, ksqlKeyword, mockKsql } from "./lib/mockKsql";
+import { mockMetrics } from "./lib/mockMetrics";
 import { ADMIN_CRITICAL_METHODS, ADMIN_WRITE_METHODS, isAdminMethod, mockAdmin } from "./lib/mockAdmin";
 /**
  * Visual fixture host bridge for the Kafka workbench (mock.html).
@@ -749,6 +750,8 @@ const invoke: DbxPluginApi["invoke"] = async <T = unknown>(method: string, rawPa
       }
     }
     result = mockKsql(method, input);
+  } else if (method.startsWith("kafka/metrics/")) {
+    result = mockMetrics(method, input, [...topics.keys()]);
   } else if (isAdminMethod(method)) {
     const applying = ADMIN_WRITE_METHODS.has(method) || (method === "kafka/acls/template/create" && !input.dryRun) || (method === "kafka/acls/csv/sync" && !input.dryRun);
     if (applying) {
