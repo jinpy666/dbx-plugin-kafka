@@ -76,16 +76,19 @@ type ConsumeParams struct {
 
 	// 过滤：filter 全文（key+value+headers 拼接），其余分通道；
 	// matchMode：contains | prefix | exact | regex。
-	Filter        string               `json:"filter,omitempty"`
-	KeyFilter     string               `json:"keyFilter,omitempty"`
-	ValueFilter   string               `json:"valueFilter,omitempty"`
-	HeaderFilter  string               `json:"headerFilter,omitempty"`
-	MatchMode     string               `json:"matchMode,omitempty"`
-	FieldFilters  []ConsumeFieldFilter `json:"fieldFilters,omitempty"`
-	TimestampFrom *int64               `json:"timestampFrom,omitempty"`
-	TimestampTo   *int64               `json:"timestampTo,omitempty"`
-	OffsetFrom    *int64               `json:"offsetFrom,omitempty"`
-	OffsetTo      *int64               `json:"offsetTo,omitempty"`
+	Filter       string               `json:"filter,omitempty"`
+	KeyFilter    string               `json:"keyFilter,omitempty"`
+	ValueFilter  string               `json:"valueFilter,omitempty"`
+	HeaderFilter string               `json:"headerFilter,omitempty"`
+	MatchMode    string               `json:"matchMode,omitempty"`
+	FieldFilters []ConsumeFieldFilter `json:"fieldFilters,omitempty"`
+	// CelFilter is a kafbat-compatible CEL smart filter over `record`
+	// (see cel_filter.go); evaluated after the other filters on the decoded value.
+	CelFilter     string `json:"celFilter,omitempty"`
+	TimestampFrom *int64 `json:"timestampFrom,omitempty"`
+	TimestampTo   *int64 `json:"timestampTo,omitempty"`
+	OffsetFrom    *int64 `json:"offsetFrom,omitempty"`
+	OffsetTo      *int64 `json:"offsetTo,omitempty"`
 
 	// 解码：decode none|base64（二次解码）；decompression 一次解压。
 	Decode        string `json:"decode,omitempty"`
@@ -170,6 +173,9 @@ type ConsumeResult struct {
 	// RetentionTruncated 标记留存超 RetentionByteBudget 预算（命中计数完整，
 	// messages 为预算内子集——cursor/样本行只覆盖留存部分）。
 	RetentionTruncated bool `json:"retentionTruncated,omitempty"`
+	// FilterErrors counts records whose celFilter evaluation failed (kafbat
+	// filterApplyErrors); they are treated as non-matching.
+	FilterErrors int `json:"filterErrors,omitempty"`
 	// TimedOut 标记扫描窗口（timeoutMs）到点退出：hasMore 为真可能只是超时
 	// 而非「还有更多」——调用方（UI/MCP）据此给出可行动提示而非静默空结果。
 	TimedOut bool `json:"timedOut,omitempty"`
@@ -244,6 +250,9 @@ type ExportResult struct {
 	// RetentionTruncated 留存超预算（评审 H-1）：导出为「预算内子集」，
 	// 计数（Matched）完整——前端据此提示改小范围分批导出。
 	RetentionTruncated bool `json:"retentionTruncated,omitempty"`
+	// FilterErrors counts records whose celFilter evaluation failed (kafbat
+	// filterApplyErrors); they are treated as non-matching.
+	FilterErrors int `json:"filterErrors,omitempty"`
 }
 
 // Produce 实现 kafka/messages/produce（批量 ≤1000 / headers / 压缩 / 指定分区；
@@ -430,6 +439,7 @@ func (s *Service) Consume(ctx context.Context, params ConsumeParams) (*ConsumeRe
 		HasMore:              result.hasMore,
 		NextPartitionOffsets: result.nextPartitionOffsets,
 		RetentionTruncated:   result.retentionTruncated,
+		FilterErrors:         result.filterErrors,
 		TimedOut:             result.timedOut,
 		Cancelled:            result.cancelled,
 	}, nil
@@ -469,6 +479,7 @@ func (s *Service) Export(ctx context.Context, req ExportRequest) (*ExportResult,
 		Exported:           len(result.messages),
 		HasMore:            result.hasMore,
 		RetentionTruncated: result.retentionTruncated,
+		FilterErrors:       result.filterErrors,
 	}, nil
 }
 
@@ -482,6 +493,7 @@ type consumeResult struct {
 	timedOut             bool
 	cancelled            bool
 	retentionTruncated   bool
+	filterErrors         int
 	nextPartitionOffsets map[int32]int64
 }
 
@@ -589,6 +601,10 @@ func (s *Service) consumeMessages(ctx context.Context, params ConsumeParams) (co
 	// wire format 解码仅支持 Confluent：provider=glue → 业务错（Phase 3 门禁）。
 	var schemaDec *schemaDecoder
 	matcher, err := newConsumeTextMatcher(params)
+	if err != nil {
+		return result, err
+	}
+	smartFilter, err := compileCelFilter(params.CelFilter)
 	if err != nil {
 		return result, err
 	}
@@ -781,6 +797,16 @@ func (s *Service) consumeMessages(ctx context.Context, params ConsumeParams) (co
 			if !fieldFiltersMatch(params.FieldFilters, matcher, record, value) {
 				continue
 			}
+			if smartFilter != nil {
+				ensureValueDecoded()
+				ok, filterErr := smartFilter.match(celRecordFromKafka(record, value))
+				if filterErr != nil {
+					result.filterErrors++
+				}
+				if !ok {
+					continue
+				}
+			}
 			matched++
 			if len(messages) >= limit {
 				continue
@@ -870,7 +896,10 @@ func validateConsumeParams(params ConsumeParams) error {
 	if err := validateFieldFilters(params.FieldFilters); err != nil {
 		return err
 	}
-	_, err := newConsumeTextMatcher(params)
+	if _, err := newConsumeTextMatcher(params); err != nil {
+		return err
+	}
+	_, err := compileCelFilter(params.CelFilter)
 	return err
 }
 
@@ -881,6 +910,7 @@ func hasConsumeFilter(params ConsumeParams) bool {
 		trimSpace(params.ValueFilter) != "" ||
 		trimSpace(params.HeaderFilter) != "" ||
 		hasFieldFilters(params.FieldFilters) ||
+		trimSpace(params.CelFilter) != "" ||
 		params.TimestampFrom != nil || params.TimestampTo != nil ||
 		params.OffsetFrom != nil || params.OffsetTo != nil
 }
@@ -1032,6 +1062,7 @@ func consumeRecentBrowsesLatest(params ConsumeParams) bool {
 		trimSpace(params.ValueFilter) == "" &&
 		trimSpace(params.HeaderFilter) == "" &&
 		len(params.FieldFilters) == 0 &&
+		trimSpace(params.CelFilter) == "" &&
 		params.TimestampFrom == nil && params.TimestampTo == nil &&
 		params.OffsetFrom == nil && params.OffsetTo == nil
 }

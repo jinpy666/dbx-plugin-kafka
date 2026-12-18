@@ -273,6 +273,8 @@ func (h *pluginHandler) Handle(
 
 	case "kafka/messages/produce":
 		return h.messagesProduce(params)
+	case "kafka/messages/filter/test":
+		return h.messagesFilterTest(params)
 	case "kafka/messages/consume":
 		return h.messagesConsume(params)
 	case "kafka/messages/consume/cancel":
@@ -652,6 +654,17 @@ func (h *pluginHandler) messagesConsume(params json.RawMessage) (any, *dbxplugin
 		return nil, bizError(err)
 	}
 	return result, nil
+}
+
+// messagesFilterTest 实现 kafka/messages/filter/test（kafbat
+// executeSmartFilterTest）：对手写样例求值 CEL 脚本，不触网、不需要连接；
+// 编译/求值错误放在 result.error 中供编辑器内联展示。
+func (h *pluginHandler) messagesFilterTest(params json.RawMessage) (any, *dbxpluginsdk.PluginError) {
+	var req kafkaconn.FilterTestRequest
+	if perr := decodeParams(params, &req); perr != nil {
+		return nil, perr
+	}
+	return kafkaconn.TestCelFilter(req), nil
 }
 
 // messagesConsumeCancel 提前中断在途一次性消费（工作台停止按钮）：按
