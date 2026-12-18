@@ -81,6 +81,8 @@ export interface ConsumeParams {
   headerFilter?: string;
   matchMode?: MatchMode;
   fieldFilters?: FieldFilter[];
+  /** kafbat-compatible CEL smart filter over `record` (key/value/headers/partition/offset/timestampMs). */
+  celFilter?: string;
   timestampFrom?: number;
   timestampTo?: number;
   offsetFrom?: number;
@@ -105,6 +107,8 @@ export interface ConsumeResult {
   cancelled?: boolean;
   /** 留存超后端字节预算（256MiB 兜底）：messages 为预算内子集，matched 计数完整。 */
   retentionTruncated?: boolean;
+  /** Records the CEL smart filter could not evaluate (kafbat filterApplyErrors); they count as non-matching. */
+  filterErrors?: number;
   nextPartitionOffsets?: Record<string, number>;
 }
 
@@ -479,6 +483,8 @@ async function callKafka<T>(method: string, params: object = {}, options?: { tim
 // -- domain methods (§5.2 of IMPL_PLAN_DBX_KAFKA) -----------------------------
 
 
+export interface FilterTestSample { filterCode: string; key?: string; value?: string; headers?: Record<string, string>; partition?: number; offset?: number; timestampMs?: number }
+export interface FilterTestResult { result: boolean; error?: string }
 export interface ConnectCluster { name: string; url: string; auth?: "none" | "basic" | "bearer" }
 export interface ConnectTask { id: number; state: string; workerId: string; trace?: string }
 export interface ConnectConnector {
@@ -629,6 +635,10 @@ export const kafkaApi = {
     return callKafka<ConsumeResult>("kafka/messages/consume", params, options);
   },
   /** 提前中断在途一次性消费（停止按钮）；原请求会尽快返回 cancelled=true 的部分结果。未知/已结束 id 返回 success:false。 */
+  /** kafbat executeSmartFilterTest: evaluate a CEL script on a sample record (no broker access). */
+  messagesFilterTest(sample: FilterTestSample) {
+    return callKafka<FilterTestResult>("kafka/messages/filter/test", sample);
+  },
   messagesConsumeCancel(consumeId: string) {
     return callKafka<{ success: boolean }>("kafka/messages/consume/cancel", { consumeId });
   },

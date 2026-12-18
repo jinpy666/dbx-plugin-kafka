@@ -118,6 +118,7 @@ func allToolDefinitions() []map[string]any {
 				"keyFilter":        map[string]any{"type": "string", "description": "Key channel filter"},
 				"valueFilter":      map[string]any{"type": "string", "description": "Value channel filter"},
 				"headerFilter":     map[string]any{"type": "string", "description": "Header channel filter"},
+				"celFilter":        map[string]any{"type": "string", "description": "kafbat-compatible CEL smart filter over `record` (partition, offset, timestampMs, key, value, keyAsText, valueAsText, headers), e.g. record.value.status == \"FAILED\""},
 				"matchMode":        map[string]any{"type": "string", "enum": []string{"contains", "prefix", "exact", "regex"}, "description": "Filter match mode (default contains)"},
 				"groupId":          map[string]any{"type": "string", "description": "Consumer group id — offsetStrategy=committed starts from the group's committed offsets (mutually exclusive with partitions/partitionOffsets)"},
 				"timestampFrom":    map[string]any{"type": "integer", "description": "Unix ms lower bound on message timestamp (inclusive; numeric strings tolerated)"},

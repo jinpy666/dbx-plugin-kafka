@@ -469,6 +469,7 @@ func (s *Server) messagesDigest(args map[string]any) (map[string]any, error) {
 		KeyFilter:      strings.TrimSpace(stringField(args, "keyFilter")),
 		ValueFilter:    strings.TrimSpace(stringField(args, "valueFilter")),
 		HeaderFilter:   strings.TrimSpace(stringField(args, "headerFilter")),
+		CelFilter:      strings.TrimSpace(stringField(args, "celFilter")),
 		MatchMode:      strings.TrimSpace(stringField(args, "matchMode")),
 		IsolationLevel: strings.TrimSpace(stringField(args, "isolationLevel")),
 		Decode:         strings.TrimSpace(stringField(args, "decode")),
