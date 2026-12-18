@@ -378,3 +378,14 @@ func TestTopicAnalysisStatusNone(t *testing.T) {
 		t.Fatalf("status = %+v, err = %v", status, err)
 	}
 }
+
+func TestSyncACLsCSVRejectsBlankContent(t *testing.T) {
+	s := NewService()
+	for _, content := range []string{"", "  \n"} {
+		_, err := s.SyncACLsCSV(context.Background(), ACLCSVRequest{ConnectionID: "x", Content: content, DryRun: true})
+		var invalid *InvalidParamsError
+		if !errors.As(err, &invalid) {
+			t.Fatalf("content %q: want InvalidParamsError, got %v", content, err)
+		}
+	}
+}
