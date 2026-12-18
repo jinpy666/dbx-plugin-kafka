@@ -109,6 +109,8 @@ export interface ConsumeResult {
   retentionTruncated?: boolean;
   /** Records the CEL smart filter could not evaluate (kafbat filterApplyErrors); they count as non-matching. */
   filterErrors?: number;
+  /** The connection's data masking applied to this topic (keys and/or values are masked). */
+  masked?: boolean;
   nextPartitionOffsets?: Record<string, number>;
 }
 

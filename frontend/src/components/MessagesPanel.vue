@@ -896,6 +896,7 @@ watch(() => props.topic, () => void loadPresets(), { immediate: true });
           :title="t('messages.uiRetentionCapped', { matched: result.matched, shown: result.messages.length })"
         >{{ t("messages.uiRetentionBadge") }}</span>
         <span v-if="result.filterErrors" class="badge badge-warn" data-testid="filter-errors-badge">{{ t("cel.filterErrors", { count: result.filterErrors }) }}</span>
+        <span v-if="result.masked" class="badge" data-testid="masked-badge">{{ t("messages.dataMasked") }}</span>
         <span v-if="rowsDropped > 0" class="badge badge-warn" :title="t('messages.uiRowsCapped', { shown: messageRows.length, total: rowsTotal })">
           {{ t("messages.uiRowsCapped", { shown: messageRows.length, total: rowsTotal }) }}
         </span>
