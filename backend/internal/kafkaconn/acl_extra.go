@@ -360,6 +360,11 @@ func (s *Service) ExportACLsCSV(ctx context.Context, req ACLCSVRequest) (map[str
 // （kafbat syncAclWithAclCsv 同义）。dryRun 只出计划；实际执行时有待删项走
 // critical 门禁（allow_delete），只新增走写门禁。
 func (s *Service) SyncACLsCSV(ctx context.Context, req ACLCSVRequest) (*ACLSyncResult, error) {
+	// 空 content 视为缺参而非"删除全部"：防止漏传字段误清空集群 ACL。
+	// 确需清空时传仅含表头的 CSV。
+	if strings.TrimSpace(req.Content) == "" {
+		return nil, &InvalidParamsError{Msg: "content is required (send a header-only CSV to remove every ACL)"}
+	}
 	desired, err := ParseACLCSV(req.Content)
 	if err != nil {
 		return nil, err
