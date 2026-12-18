@@ -508,6 +508,26 @@ export interface KsqlExecuteResult { kind: "query" | "statement"; statement: str
 export interface KsqlExecuteOptions { streamsProperties?: Record<string, string>; maxRows?: number; timeoutMs?: number; confirmTarget?: string }
 /** kafbat KsqlStreamDescription / KsqlTableDescription. */
 export interface KsqlSource { name: string; topic: string; keyFormat: string; valueFormat: string; isWindowed?: boolean }
+/** kafbat Metric; NaN / ±Inf arrive as strings. */
+export interface MetricSample { name: string; labels?: Record<string, string>; value: number | string }
+export interface MetricsSettings {
+  scrape: { type: string; port: number; path?: string; ssl?: boolean } | null;
+  prometheus: { url: string; clusterLabel?: string } | null;
+  pushgateway: { url: string; job?: string } | null;
+  clusterLabel: string;
+}
+/** kafbat BrokerMetrics plus IO rates (IoRatesMetricsScanner). */
+export interface BrokerMetrics {
+  brokerId: number; segmentSize?: number; segmentCount?: number; bytesInPerSec?: number; bytesOutPerSec?: number;
+  metrics: MetricSample[]; scraped: boolean; error?: string;
+}
+export interface GraphDescription { id: string; type: "range" | "instant"; defaultPeriod?: string; parameters: Array<{ name: string }> }
+export interface PrometheusSeries { metric: Record<string, string>; value?: [number, string]; values?: Array<[number, string]> }
+/** Prometheus HTTP API response, passed through (kafbat PrometheusApiQueryResponse). */
+export interface PrometheusQueryResponse {
+  status: "success" | "error"; error?: string; errorType?: string; warnings?: string[];
+  data?: { resultType: "matrix" | "vector" | "scalar" | "string"; result: PrometheusSeries[] | [number, string] };
+}
 /** kafka/connect/overview: kafbat getConnects(withStats) + getAllConnectors. */
 export interface ConnectClusterOverview {
   name: string; url: string; version?: string; commit?: string; kafkaClusterId?: string;
@@ -542,6 +562,15 @@ export const kafkaApi = {
   ksqlExecute(server: string, ksql: string, options: KsqlExecuteOptions = {}) { return callKafka<KsqlExecuteResult>("kafka/ksql/execute", { server, ksql, ...options }, { timeoutMs: (options.timeoutMs ?? 15000) + 10000 }); },
   ksqlStreams(server: string) { return callKafka<{ streams: KsqlSource[] }>("kafka/ksql/streams/list", { server }); },
   ksqlTables(server: string) { return callKafka<{ tables: KsqlSource[] }>("kafka/ksql/tables/list", { server }); },
+  metricsSettings() { return callKafka<MetricsSettings>("kafka/metrics/settings"); },
+  clusterMetrics() { return callKafka<{ metrics: MetricSample[]; collectedAt: number }>("kafka/metrics/cluster"); },
+  brokerMetrics(brokerId: number) { return callKafka<BrokerMetrics>("kafka/metrics/broker", { brokerId }); },
+  exportMetrics() { return callKafka<{ text: string; count: number; warnings: string[] }>("kafka/metrics/export", {}, { timeoutMs: 60000 }); },
+  pushMetrics() { return callKafka<{ success: boolean; pushed: number; warnings: string[] }>("kafka/metrics/push", {}, { timeoutMs: 60000 }); },
+  graphsList() { return callKafka<{ graphs: GraphDescription[] }>("kafka/metrics/graphs/list"); },
+  graphData(id: string, parameters: Record<string, string>, from?: string, to?: string) {
+    return callKafka<PrometheusQueryResponse>("kafka/metrics/graphs/data", { id, parameters, ...(from ? { from } : {}), ...(to ? { to } : {}) });
+  },
 
   // brokers
   brokersList() {
