@@ -710,6 +710,21 @@
           "binding": "config",
           "description": "Optional kafbat-style masking rules applied to message keys/values of matching topics before any filter, in browse, stream, export and MCP. Array of {type: MASK | REPLACE | REMOVE, fields or fieldsNamePattern, topicKeysPattern and/or topicValuesPattern, replacement, maskingCharsReplacement}. Patterns must match the whole name.",
           "placeholder": "[{\"type\":\"MASK\",\"fields\":[\"email\",\"phone\"],\"topicValuesPattern\":\"customers.*\"}]"
+        },
+        {
+          "key": "ksqldb_servers",
+          "label": "ksqlDB servers (JSON)",
+          "type": "textarea",
+          "binding": "config",
+          "description": "Optional array of {name,url,auth} for ksqlDB servers used by the ksqlDB tab. auth is none, basic or bearer. Never put credentials in URLs.",
+          "placeholder": "[{\"name\":\"local\",\"url\":\"http://localhost:8088\",\"auth\":\"none\"}]"
+        },
+        {
+          "key": "ksqldb_credentials",
+          "label": "ksqlDB credentials (JSON)",
+          "type": "textarea",
+          "binding": "secret",
+          "description": "Optional object keyed by ksqlDB server name. Values: username, password, bearerToken, tlsCaCert, tlsClientCert, tlsClientKey. TLS values accept PEM or absolute server paths. Stored only in the DBX Secret Store."
         }
       ]
     },
@@ -919,6 +934,14 @@
             "data_masking": {
               "label": "数据脱敏规则（JSON）",
               "description": "可选的 kafbat 风格脱敏规则：在任何过滤之前，对匹配 topic 的消息 key/value 生效，覆盖浏览、流式、导出与 MCP。数组元素为 {type: MASK | REPLACE | REMOVE、fields 或 fieldsNamePattern、topicKeysPattern 和/或 topicValuesPattern、replacement、maskingCharsReplacement}。模式需匹配完整名称。"
+            },
+            "ksqldb_servers": {
+              "label": "ksqlDB 服务器（JSON）",
+              "description": "可选的 {name,url,auth} 数组，供 ksqlDB 标签页使用。auth 取 none、basic 或 bearer。切勿在 URL 中放置凭据。"
+            },
+            "ksqldb_credentials": {
+              "label": "ksqlDB 凭据（JSON）",
+              "description": "以 ksqlDB 服务器名为键的可选对象。取值：username、password、bearerToken、tlsCaCert、tlsClientCert、tlsClientKey。TLS 值接受 PEM 或服务器绝对路径。仅存于 DBX Secret Store。"
             }
           }
         },
@@ -1125,6 +1148,14 @@
             "data_masking": {
               "label": "資料遮罩規則（JSON）",
               "description": "可選的 kafbat 風格遮罩規則：在任何過濾之前，對符合 topic 的訊息 key/value 生效，涵蓋瀏覽、串流、匯出與 MCP。陣列元素為 {type: MASK | REPLACE | REMOVE、fields 或 fieldsNamePattern、topicKeysPattern 和/或 topicValuesPattern、replacement、maskingCharsReplacement}。模式需符合完整名稱。"
+            },
+            "ksqldb_servers": {
+              "label": "ksqlDB 伺服器（JSON）",
+              "description": "可選的 {name,url,auth} 陣列，供 ksqlDB 分頁使用。auth 取 none、basic 或 bearer。切勿在 URL 中放置憑證。"
+            },
+            "ksqldb_credentials": {
+              "label": "ksqlDB 憑證（JSON）",
+              "description": "以 ksqlDB 伺服器名稱為鍵的可選物件。取值：username、password、bearerToken、tlsCaCert、tlsClientCert、tlsClientKey。TLS 值接受 PEM 或伺服器絕對路徑。僅存於 DBX Secret Store。"
             }
           }
         },
@@ -1331,6 +1362,14 @@
             "data_masking": {
               "label": "Data masking rules (JSON)",
               "description": "Optional kafbat-style masking rules applied to message keys/values of matching topics before any filter, in browse, stream, export and MCP. Array of {type: MASK | REPLACE | REMOVE, fields or fieldsNamePattern, topicKeysPattern and/or topicValuesPattern, replacement, maskingCharsReplacement}. Patterns must match the whole name."
+            },
+            "ksqldb_servers": {
+              "label": "ksqlDB servers (JSON)",
+              "description": "Optional array of {name,url,auth} for ksqlDB servers used by the ksqlDB tab. auth is none, basic or bearer. Never put credentials in URLs."
+            },
+            "ksqldb_credentials": {
+              "label": "ksqlDB credentials (JSON)",
+              "description": "Optional object keyed by ksqlDB server name. Values: username, password, bearerToken, tlsCaCert, tlsClientCert, tlsClientKey. TLS values accept PEM or absolute server paths. Stored only in the DBX Secret Store."
             }
           }
         },
@@ -1537,6 +1576,14 @@
             "data_masking": {
               "label": "Reglas de enmascaramiento de datos (JSON)",
               "description": "Reglas opcionales de enmascaramiento al estilo kafbat, aplicadas a claves/valores de los temas que coincidan antes de cualquier filtro, en navegación, streaming, exportación y MCP. Array de {type: MASK | REPLACE | REMOVE, fields o fieldsNamePattern, topicKeysPattern y/o topicValuesPattern, replacement, maskingCharsReplacement}. Los patrones deben coincidir con el nombre completo."
+            },
+            "ksqldb_servers": {
+              "label": "Servidores ksqlDB (JSON)",
+              "description": "Array opcional de {name,url,auth} con los servidores ksqlDB que usa la pestaña ksqlDB. auth es none, basic o bearer. Nunca pongas credenciales en las URL."
+            },
+            "ksqldb_credentials": {
+              "label": "Credenciales de ksqlDB (JSON)",
+              "description": "Objeto opcional indexado por nombre de servidor ksqlDB. Valores: username, password, bearerToken, tlsCaCert, tlsClientCert, tlsClientKey. Los valores TLS aceptan PEM o rutas absolutas del servidor. Se guarda solo en el DBX Secret Store."
             }
           }
         },
@@ -1743,6 +1790,14 @@
             "data_masking": {
               "label": "Regole di mascheramento dati (JSON)",
               "description": "Regole facoltative di mascheramento in stile kafbat, applicate a chiavi/valori dei topic corrispondenti prima di qualsiasi filtro, in navigazione, streaming, esportazione e MCP. Array di {type: MASK | REPLACE | REMOVE, fields o fieldsNamePattern, topicKeysPattern e/o topicValuesPattern, replacement, maskingCharsReplacement}. I pattern devono corrispondere al nome completo."
+            },
+            "ksqldb_servers": {
+              "label": "Server ksqlDB (JSON)",
+              "description": "Array opzionale di {name,url,auth} con i server ksqlDB usati dalla scheda ksqlDB. auth è none, basic o bearer. Non inserire mai credenziali negli URL."
+            },
+            "ksqldb_credentials": {
+              "label": "Credenziali ksqlDB (JSON)",
+              "description": "Oggetto opzionale indicizzato per nome del server ksqlDB. Valori: username, password, bearerToken, tlsCaCert, tlsClientCert, tlsClientKey. I valori TLS accettano PEM o percorsi assoluti del server. Salvato solo nel DBX Secret Store."
             }
           }
         },
@@ -1949,6 +2004,14 @@
             "data_masking": {
               "label": "データマスキングルール (JSON)",
               "description": "任意の kafbat 形式マスキングルール。一致するトピックのメッセージキー/値に、どのフィルターよりも先に適用されます (閲覧、ストリーム、エクスポート、MCP)。{type: MASK | REPLACE | REMOVE、fields または fieldsNamePattern、topicKeysPattern と/または topicValuesPattern、replacement、maskingCharsReplacement} の配列。パターンは名前全体に一致する必要があります。"
+            },
+            "ksqldb_servers": {
+              "label": "ksqlDB サーバー（JSON）",
+              "description": "ksqlDB タブで使う ksqlDB サーバーの {name,url,auth} 配列（任意）。auth は none、basic、bearer のいずれか。URL に認証情報を含めないでください。"
+            },
+            "ksqldb_credentials": {
+              "label": "ksqlDB 認証情報（JSON）",
+              "description": "ksqlDB サーバー名をキーとする任意のオブジェクト。値：username、password、bearerToken、tlsCaCert、tlsClientCert、tlsClientKey。TLS 値は PEM またはサーバー上の絶対パスを受け付けます。DBX Secret Store にのみ保存されます。"
             }
           }
         },
@@ -2155,6 +2218,14 @@
             "data_masking": {
               "label": "Regras de mascaramento de dados (JSON)",
               "description": "Regras opcionais de mascaramento no estilo kafbat, aplicadas a chaves/valores dos tópicos correspondentes antes de qualquer filtro, em navegação, streaming, exportação e MCP. Array de {type: MASK | REPLACE | REMOVE, fields ou fieldsNamePattern, topicKeysPattern e/ou topicValuesPattern, replacement, maskingCharsReplacement}. Os padrões devem corresponder ao nome completo."
+            },
+            "ksqldb_servers": {
+              "label": "Servidores ksqlDB (JSON)",
+              "description": "Array opcional de {name,url,auth} com os servidores ksqlDB usados pela aba ksqlDB. auth é none, basic ou bearer. Nunca coloque credenciais nas URLs."
+            },
+            "ksqldb_credentials": {
+              "label": "Credenciais do ksqlDB (JSON)",
+              "description": "Objeto opcional indexado pelo nome do servidor ksqlDB. Valores: username, password, bearerToken, tlsCaCert, tlsClientCert, tlsClientKey. Valores TLS aceitam PEM ou caminhos absolutos no servidor. Armazenado apenas no DBX Secret Store."
             }
           }
         },
