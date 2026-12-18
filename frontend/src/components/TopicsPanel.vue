@@ -46,6 +46,7 @@ const emit = defineEmits<{
   (e: "notify", message: string): void;
   (e: "refresh"): void;
   (e: "open-connect", topic: string): void;
+  (e: "open-admin", topic: string): void;
 }>();
 
 const selected = ref<KafkaTopic | null>(null);
@@ -382,6 +383,7 @@ watch(
           <Plus aria-hidden="true" /><span>{{ t("topics.create") }}</span>
         </button>
         <button class="toolbar-button" type="button" :disabled="!selected" @click="selected && emit('open-connect', selected.name)">{{ t("connect.title") }}</button>
+        <button class="toolbar-button" type="button" :disabled="!selected" @click="selected && emit('open-admin', selected.name)">{{ t("admin.sections.topic") }}</button>
         <button
           class="qb-add"
           type="button"

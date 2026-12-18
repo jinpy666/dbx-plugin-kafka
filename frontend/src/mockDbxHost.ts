@@ -1,4 +1,5 @@
 import { mockConnect } from "./lib/mockConnect";
+import { ADMIN_CRITICAL_METHODS, ADMIN_WRITE_METHODS, isAdminMethod, mockAdmin } from "./lib/mockAdmin";
 /**
  * Visual fixture host bridge for the Kafka workbench (mock.html).
  *
@@ -738,6 +739,15 @@ const invoke: DbxPluginApi["invoke"] = async <T = unknown>(method: string, rawPa
       guardWrite("connect", String(input.connector ?? ""), { critical, ...(critical ? { confirmTopic: String(input.confirmConnector ?? "") } : {}) });
     }
     result = mockConnect(method, input);
+  } else if (isAdminMethod(method)) {
+    const applying = ADMIN_WRITE_METHODS.has(method) || (method === "kafka/acls/template/create" && !input.dryRun) || (method === "kafka/acls/csv/sync" && !input.dryRun);
+    if (applying) {
+      const critical = ADMIN_CRITICAL_METHODS.has(method);
+      const target = String(input.topic ?? input.group ?? input.name ?? input.principal ?? "cluster");
+      const confirm = method === "kafka/topics/recreate" ? String(input.confirmTopic ?? "") : method === "kafka/groups/offsets/delete" ? String(input.confirmGroup ?? "") : undefined;
+      guardWrite("admin", method === "kafka/groups/offsets/delete" ? String(input.group ?? "") : target, { critical, ...(confirm !== undefined ? { confirmTopic: confirm } : {}) });
+    }
+    result = mockAdmin(method, input, [...topics.keys()]);
   } else if (method === "kafka/brokers/list") {
     result = { brokers, connectionSource: "bootstrap" };
   } else if (method === "kafka/brokers/config") {

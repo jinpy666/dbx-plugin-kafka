@@ -746,6 +746,77 @@ export const kafkaApi = {
   },
 };
 
+// -- Kafbat parity admin surface (backend/internal/kafkaconn/admin.go, acl_extra.go, analysis.go) --
+
+export interface ClusterBrokerStats { nodeId: number; host: string; port: number; rack?: string; controller?: boolean; leaders: number; replicas: number; outOfSync: number; leaderSkew: number; replicaSkew: number }
+export interface ClusterStats {
+  clusterId?: string; controller: number; brokerCount: number; topicCount: number; internalTopicCount: number;
+  partitionCount: number; onlinePartitionCount: number; offlinePartitionCount: number; underReplicatedPartitions: number;
+  replicaCount: number; inSyncReplicaCount: number; outOfSyncReplicaCount: number; brokers: ClusterBrokerStats[];
+}
+export interface TopicSpecResult { topic: string; partitions: number; replicationFactor: number; config: Record<string, string> }
+export interface ReplicaAssignment { partition: number; replicas: number[]; error?: string }
+export interface ActiveProducer { partition: number; leader: number; producerId: number; producerEpoch: number; lastSequence: number; lastTimestamp: number; coordinatorEpoch: number; currentTxnStartOffset: number }
+export interface GroupLagSummary { group: string; state?: string; coordinator: number; members: number; topics: string[]; lag: number; error?: string }
+export interface AnalysisSizeStats { sum: number; min: number; max: number; avg: number; p50: number; p75: number; p95: number; p99: number; p999: number; samples: number }
+export interface AnalysisStats {
+  partition?: number; totalMessages: number; minOffset?: number; maxOffset?: number; minTimestamp?: number; maxTimestamp?: number;
+  nullKeys: number; nullValues: number; approxUniqKeys: number; approxUniqValues: number; keySize: AnalysisSizeStats; valueSize: AnalysisSizeStats;
+  hourlyCounts?: Array<{ hourStart: number; count: number }>;
+}
+export type AnalysisState = "none" | "running" | "completed" | "canceled" | "failed";
+export interface AnalysisStatus { topic: string; state: AnalysisState; scanned: number; total: number; percent: number; startedAt?: number; finishedAt?: number; error?: string; result?: { total: AnalysisStats; partitions: AnalysisStats[] } }
+export interface LogDirPartition { partition: number; size: number; offsetLag: number; isFuture?: boolean }
+export interface LogDirInfo { broker: number; dir: string; error?: string; size: number; totalBytes: number; usableBytes: number; topics: Array<{ topic: string; size: number; partitions: LogDirPartition[] }> }
+export type AclTemplateKind = "consumer" | "producer" | "streams";
+export interface AclTemplateParams {
+  kind: AclTemplateKind; principal: string; host?: string; topics?: string[]; topicsPrefix?: string; groups?: string[]; groupsPrefix?: string;
+  transactionalId?: string; transactionalIdPrefix?: string; idempotent?: boolean; applicationId?: string; inputTopics?: string[]; outputTopics?: string[];
+}
+export interface AclSyncResult { toAdd: KafkaAcl[]; toDelete: KafkaAcl[]; applied: boolean; errors: string[] }
+export interface QuotaEntity { user?: string; clientId?: string; ip?: string }
+export interface ClientQuota extends QuotaEntity { quotas: Record<string, number> }
+
+/** 删除后重建需要等待 broker 异步删除完成（后端最多 30s），前端放宽到 60s。 */
+const RECREATE_TIMEOUT_MS = 60_000;
+
+export const adminApi = {
+  clusterStats() { return callKafka<ClusterStats>("kafka/cluster/stats"); },
+  topicClone(topic: string, newTopic: string, partitions?: number, replicationFactor?: number) {
+    return callKafka<TopicSpecResult>("kafka/topics/clone", { topic, newTopic, ...(partitions ? { partitions } : {}), ...(replicationFactor ? { replicationFactor } : {}) });
+  },
+  topicRecreate(topic: string, confirmTopic: string) {
+    return callKafka<TopicSpecResult>("kafka/topics/recreate", { topic, confirmTopic }, { timeoutMs: RECREATE_TIMEOUT_MS });
+  },
+  topicReplicationUpdate(topic: string, replicationFactor: number) {
+    return callKafka<{ topic: string; replicationFactor: number; assignments: ReplicaAssignment[] }>("kafka/topics/replication/update", { topic, replicationFactor });
+  },
+  topicProducers(topic: string) { return callKafka<{ producers: ActiveProducer[]; errors: Array<{ partition: number; error: string }> }>("kafka/topics/producers/list", { topic }); },
+  topicGroups(topic: string) { return callKafka<{ groups: GroupLagSummary[] }>("kafka/topics/groups", { topic }); },
+  analysisStart(topic: string) { return callKafka<AnalysisStatus>("kafka/topics/analysis/start", { topic }); },
+  analysisStatus(topic: string) { return callKafka<AnalysisStatus>("kafka/topics/analysis/status", { topic }); },
+  analysisCancel(topic: string) { return callKafka<AnalysisStatus>("kafka/topics/analysis/cancel", { topic }); },
+  groupsLag() { return callKafka<{ groups: GroupLagSummary[] }>("kafka/groups/lag"); },
+  groupOffsetsDelete(group: string, topic: string, confirmGroup: string) {
+    return callKafka<{ rows: Array<{ partition: number; ok: boolean; error?: string }> }>("kafka/groups/offsets/delete", { group, topic, confirmGroup });
+  },
+  /** value=null 删除动态配置；brokerId 省略 = 集群级默认。 */
+  brokerConfigAlter(brokerId: number | undefined, name: string, value: string | null) {
+    return callKafka<{ success: boolean }>("kafka/brokers/config/alter", { ...(brokerId === undefined ? {} : { brokerId }), name, value });
+  },
+  logDirs(brokerIds?: number[]) { return callKafka<{ logDirs: LogDirInfo[] }>("kafka/brokers/logdirs", brokerIds?.length ? { brokerIds } : {}); },
+  logDirMove(brokerId: number, topic: string, partition: number, logDir: string) {
+    return callKafka<{ success: boolean }>("kafka/brokers/logdirs/move", { brokerId, topic, partition, logDir });
+  },
+  aclTemplate(params: AclTemplateParams, dryRun: boolean) {
+    return callKafka<{ acls: KafkaAcl[]; applied: boolean; errors: string[] }>("kafka/acls/template/create", { ...params, dryRun });
+  },
+  aclCsvExport() { return callKafka<{ content: string; filename: string; count: number }>("kafka/acls/csv/export"); },
+  aclCsvSync(content: string, dryRun: boolean) { return callKafka<AclSyncResult>("kafka/acls/csv/sync", { content, dryRun }); },
+  quotasList() { return callKafka<{ quotas: ClientQuota[] }>("kafka/quotas/list"); },
+  quotaUpsert(entity: QuotaEntity, quotas: Record<string, number>) { return callKafka<{ success: boolean }>("kafka/quotas/upsert", { ...entity, quotas }); },
+};
+
 // -- events (§5.4) ------------------------------------------------------------
 
 export interface KafkaStreamMessagesEvent {
