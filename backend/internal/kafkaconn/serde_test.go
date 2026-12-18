@@ -105,6 +105,23 @@ func TestSerdeAvroEmbedded(t *testing.T) {
 	if err != nil || string(got) != `{"name":"Ann","age":{"int":30}}` {
 		t.Fatalf("got %s err %v", got, err)
 	}
+	nested, err := goavro.NewCodec(`{"type":"record","name":"Order","namespace":"shop","fields":[{"name":"id","type":"string"},{"name":"zeta","type":"int"},{"name":"customer","type":["null",{"type":"record","name":"Customer","fields":[{"name":"name","type":"string"},{"name":"age","type":"int"}]}]},{"name":"items","type":{"type":"array","items":"shop.Customer"}},{"name":"tags","type":{"type":"map","values":"int"}}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ { // map iteration order varies between runs
+		buf.Reset()
+		writer, _ = goavro.NewOCFWriter(goavro.OCFConfig{W: &buf, Codec: nested})
+		customer := map[string]any{"name": "Ann", "age": 30}
+		if err := writer.Append([]any{map[string]any{"id": "o1", "zeta": 1, "customer": goavro.Union("shop.Customer", customer), "items": []any{customer}, "tags": map[string]any{"b": 2, "a": 1}}}); err != nil {
+			t.Fatal(err)
+		}
+		got, err = deserialize("avro-embedded", buf.Bytes(), nil, false)
+		want := `{"id":"o1","zeta":1,"customer":{"shop.Customer":{"name":"Ann","age":30}},"items":[{"name":"Ann","age":30}],"tags":{"a":1,"b":2}}`
+		if err != nil || string(got) != want {
+			t.Fatalf("got %s err %v", got, err)
+		}
+	}
 	if _, err := deserialize("avro-embedded", []byte("nope"), nil, false); err == nil {
 		t.Fatal("non-OCF input must fail")
 	}
