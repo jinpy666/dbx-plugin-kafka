@@ -84,7 +84,11 @@ type ConsumeParams struct {
 	FieldFilters []ConsumeFieldFilter `json:"fieldFilters,omitempty"`
 	// CelFilter is a kafbat-compatible CEL smart filter over `record`
 	// (see cel_filter.go); evaluated after the other filters on the decoded value.
-	CelFilter     string `json:"celFilter,omitempty"`
+	CelFilter string `json:"celFilter,omitempty"`
+	// KeySerde / ValueSerde pick a kafbat built-in SerDe (serde.go) applied
+	// after decode/decompression. ValueSerde cannot be combined with schema.
+	KeySerde      string `json:"keySerde,omitempty"`
+	ValueSerde    string `json:"valueSerde,omitempty"`
 	TimestampFrom *int64 `json:"timestampFrom,omitempty"`
 	TimestampTo   *int64 `json:"timestampTo,omitempty"`
 	OffsetFrom    *int64 `json:"offsetFrom,omitempty"`
@@ -602,6 +606,10 @@ func (s *Service) consumeMessages(ctx context.Context, params ConsumeParams) (co
 	if err != nil {
 		return result, err
 	}
+	keySerde, valueSerde, err := consumeSerdes(params)
+	if err != nil {
+		return result, err
+	}
 	decompressMethod, err := normalizeDecompressMethod(params.Decompression)
 	if err != nil {
 		return result, err
@@ -769,6 +777,18 @@ func (s *Service) consumeMessages(ctx context.Context, params ConsumeParams) (co
 			}
 			nextPartitionOffset(nextPartitionOffsets, record)
 			// 字段过滤需要解码 value 时惰性解码。
+			// Key SerDe first: masking and filters see the deserialized key.
+			rawKey := record.Key
+			keyErr := ""
+			if keySerde != "" && record.Key != nil {
+				if out, serdeErr := deserialize(keySerde, record.Key, nil, true); serdeErr != nil {
+					keyErr = "key " + keySerde + ": " + serdeErr.Error()
+				} else {
+					keyed := *record
+					keyed.Key = out
+					record = &keyed
+				}
+			}
 			value := record.Value
 			decoded := false
 			decodeErr := ""
@@ -780,6 +800,13 @@ func (s *Service) consumeMessages(ctx context.Context, params ConsumeParams) (co
 				}
 				valueDecoded = true
 				value, decoded, decodeErr = decodeConsumeValue(record.Value, decodeMethod, decompressMethod)
+				if valueSerde != "" && decodeErr == "" {
+					if out, serdeErr := deserialize(valueSerde, value, rawKey, false); serdeErr != nil {
+						decodeErr = valueSerde + ": " + serdeErr.Error()
+					} else {
+						value, decoded = out, true
+					}
+				}
 				if schemaDec != nil {
 					out, info, schemaErr := schemaDec.decode(consumeCtx, value)
 					if schemaErr != nil {
@@ -839,6 +866,9 @@ func (s *Service) consumeMessages(ctx context.Context, params ConsumeParams) (co
 			if !retention.admit(len(value)) {
 				result.retentionTruncated = true
 				continue
+			}
+			if keyErr != "" {
+				decodeErr = strings.TrimPrefix(decodeErr+"; "+keyErr, "; ")
 			}
 			msg := messageFromRecordWithSchema(record, value, decoded, decodeErr, committed, recordSchemaInfo, params.SkipValueBase64)
 			// 响应传输预算（KAFKA-H2）：序列化估算超 SDK 单行上限即停止
@@ -921,8 +951,27 @@ func validateConsumeParams(params ConsumeParams) error {
 	if _, err := newConsumeTextMatcher(params); err != nil {
 		return err
 	}
-	_, err := compileCelFilter(params.CelFilter)
+	if _, err := compileCelFilter(params.CelFilter); err != nil {
+		return err
+	}
+	_, _, err := consumeSerdes(params)
 	return err
+}
+
+// consumeSerdes validates keySerde/valueSerde.
+func consumeSerdes(params ConsumeParams) (string, string, error) {
+	keySerde, err := normalizeSerde("keySerde", params.KeySerde)
+	if err != nil {
+		return "", "", err
+	}
+	valueSerde, err := normalizeSerde("valueSerde", params.ValueSerde)
+	if err != nil {
+		return "", "", err
+	}
+	if valueSerde != "" && params.Schema != nil && trimSpace(params.Schema.Subject) != "" {
+		return "", "", errf("valueSerde cannot be combined with schema decoding")
+	}
+	return keySerde, valueSerde, nil
 }
 
 // hasConsumeFilter 报告参数中是否带任何过滤（含范围与字段过滤）。

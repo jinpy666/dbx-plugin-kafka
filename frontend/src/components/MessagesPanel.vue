@@ -13,7 +13,7 @@ import { useModalBehavior } from "../lib/modalBehavior";
 import DbxAgGrid from "./DbxAgGrid.vue";
 import MessageDetailDrawer from "./MessageDetailDrawer.vue";
 import CelFilterEditor from "./CelFilterEditor.vue";
-import { kafkaApi, type ConsumeResult, type KafkaMessage, type KafkaTopic, type MatchMode, type OffsetStrategy } from "../lib/api";
+import { kafkaApi, SERDE_NAMES, type ConsumeResult, type KafkaMessage, type KafkaTopic, type MatchMode, type OffsetStrategy } from "../lib/api";
 import type { MessageRow } from "../lib/kafkaColumns";
 import { messageCellCopyText, MINIMAL_MESSAGE_FIELDS } from "../lib/kafkaColumns";
 import { serializeMessagesToCsv, serializeMessagesToJson, serializeMessagesToTsv } from "../lib/messageExport";
@@ -77,6 +77,8 @@ const {
   offsetTo,
   decode,
   decompression,
+  keySerde,
+  valueSerde,
   formOpen,
   toggleFormOpen,
   strategyLabel,
@@ -797,6 +799,18 @@ watch(() => props.topic, () => void loadPresets(), { immediate: true });
                 <option value="lz4">lz4</option>
                 <option value="zstd">zstd</option>
                 <option value="snappy">snappy</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>{{ t("messages.keySerde") }}</span>
+              <select v-model="keySerde" data-testid="key-serde">
+                <option v-for="name in SERDE_NAMES" :key="name" :value="name">{{ name }}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>{{ t("messages.valueSerde") }}</span>
+              <select v-model="valueSerde" data-testid="value-serde" :disabled="schemaEnabled" :title="schemaEnabled ? t('messages.valueSerdeSchemaHint') : ''">
+                <option v-for="name in SERDE_NAMES" :key="name" :value="name">{{ name }}</option>
               </select>
             </label>
             <label class="field--wide checkbox">
