@@ -659,4 +659,23 @@ describe("预设", () => {
     expect(params.matchMode).toBeUndefined();
     expect(form.filterCount.value).toBe(1);
   });
+
+  it("sends key/value SerDes and drops valueSerde when schema decoding is on", () => {
+    const form = makeForm();
+    form.keySerde.value = "int64";
+    form.valueSerde.value = "msgpack";
+    let params = form.buildParams();
+    expect(params.keySerde).toBe("int64");
+    expect(params.valueSerde).toBe("msgpack");
+    expect(form.decodeLabel.value).toContain("msgpack");
+    form.keySerde.value = "string";
+    form.schemaEnabled.value = true;
+    form.schemaSubject.value = "orders-value";
+    params = form.buildParams();
+    expect(params.keySerde).toBeUndefined();
+    expect(params.valueSerde).toBeUndefined();
+    expect(params.schema?.subject).toBe("orders-value");
+    form.resetForm();
+    expect(form.valueSerde.value).toBe("string");
+  });
 });

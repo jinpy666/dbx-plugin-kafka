@@ -13,6 +13,9 @@ export type IsolationLevel = "read_uncommitted" | "read_committed";
 export type MatchMode = "contains" | "prefix" | "exact" | "regex";
 export type DecodeMode = "none" | "base64";
 export type Decompression = "none" | "gzip" | "lz4" | "zstd" | "snappy";
+/** kafbat built-in SerDes (backend serde.go). */
+export const SERDE_NAMES = ["string", "hex", "base64", "int32", "int64", "uint32", "uint64", "uuid", "msgpack", "protobuf-raw", "avro-embedded", "consumer-offsets"] as const;
+export type SerdeName = (typeof SERDE_NAMES)[number];
 export type Compression = "none" | "gzip" | "lz4" | "zstd" | "snappy";
 
 /** 投递确认级别（Lane 2）：all（默认）| 1（仅 leader）；acks=0 后端不支持（同步 produce）。 */
@@ -89,6 +92,9 @@ export interface ConsumeParams {
   offsetTo?: number;
   decode?: DecodeMode;
   decompression?: Decompression;
+  /** kafbat built-in SerDe for keys / values (default string; valueSerde excludes schema). */
+  keySerde?: SerdeName;
+  valueSerde?: SerdeName;
   /** SR 解码挂载（Phase 2；与 decode 内层解码可叠加，后端先 SR 再内层）。 */
   schema?: SchemaAttach;
   /** 本次消费的取消句柄（前端生成的 uuid）：配合 messagesConsumeCancel 提前中断扫描窗口。 */
