@@ -499,6 +499,15 @@ export interface ConnectConnector {
   name: string; type?: string; state?: string; workerId?: string; trace?: string;
   tasks: ConnectTask[]; topics: string[]; consumerGroup?: string; connectorClass?: string; error?: string;
 }
+/** ksqlDB server settings (ksqldb_servers), same shape as Connect clusters. */
+export interface KsqlServer { name: string; url: string; auth?: string }
+export interface KsqlServerInfo { version: string; kafkaClusterId: string; ksqlServiceId: string; serverStatus: string }
+/** kafbat KsqlResponseTable. */
+export interface KsqlTable { header: string; columnNames: string[]; values: unknown[][]; error?: boolean }
+export interface KsqlExecuteResult { kind: "query" | "statement"; statement: string; tables: KsqlTable[]; truncated: boolean; durationMs: number }
+export interface KsqlExecuteOptions { streamsProperties?: Record<string, string>; maxRows?: number; timeoutMs?: number; confirmTarget?: string }
+/** kafbat KsqlStreamDescription / KsqlTableDescription. */
+export interface KsqlSource { name: string; topic: string; keyFormat: string; valueFormat: string; isWindowed?: boolean }
 /** kafka/connect/overview: kafbat getConnects(withStats) + getAllConnectors. */
 export interface ConnectClusterOverview {
   name: string; url: string; version?: string; commit?: string; kafkaClusterId?: string;
@@ -527,6 +536,12 @@ export const kafkaApi = {
   connectAction(cluster: string, connector: string, action: ConnectAction) { return callKafka<ConnectOperationResult>("kafka/connect/connectors/action", { cluster, connector, action }); },
   connectTaskRestart(cluster: string, connector: string, taskId: number) { return callKafka<ConnectOperationResult>("kafka/connect/tasks/restart", { cluster, connector, taskId }); },
   connectResetOffsets(cluster: string, connector: string, confirmConnector: string) { return callKafka<ConnectOperationResult>("kafka/connect/offsets/reset", { cluster, connector, confirmConnector }); },
+  ksqlServers() { return callKafka<{ servers: KsqlServer[] }>("kafka/ksql/servers/list"); },
+  ksqlInfo(server: string) { return callKafka<KsqlServerInfo>("kafka/ksql/info", { server }); },
+  // Push queries run until maxRows / timeoutMs: give the host call 10s headroom past the backend deadline.
+  ksqlExecute(server: string, ksql: string, options: KsqlExecuteOptions = {}) { return callKafka<KsqlExecuteResult>("kafka/ksql/execute", { server, ksql, ...options }, { timeoutMs: (options.timeoutMs ?? 15000) + 10000 }); },
+  ksqlStreams(server: string) { return callKafka<{ streams: KsqlSource[] }>("kafka/ksql/streams/list", { server }); },
+  ksqlTables(server: string) { return callKafka<{ tables: KsqlSource[] }>("kafka/ksql/tables/list", { server }); },
 
   // brokers
   brokersList() {

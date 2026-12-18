@@ -38,6 +38,7 @@ import (
 // connSecrets 是 binding:secret 的连接凭据（仅存内存，禁止落日志/审计/事件）。
 type connSecrets struct {
 	ConnectCredentials  map[string]ConnectCredentials
+	KsqlCredentials     map[string]ConnectCredentials
 	SASLPassword        string
 	TLSClientKey        string
 	SRPassword          string
@@ -649,6 +650,12 @@ func NewProfileFromLifecycle(params *lifecycle.Params) (Profile, connSecrets, er
 	}
 	profile.ConnectClusters = clusters
 	secrets.ConnectCredentials = credentials
+	ksqlServers, ksqlCredentials, ksqlErr := parseKsqlSettings(params.ConfigString("ksqldb_servers"), params.SecretString("ksqldb_credentials"))
+	if ksqlErr != nil {
+		return Profile{}, connSecrets{}, ksqlErr
+	}
+	profile.KsqlServers = ksqlServers
+	secrets.KsqlCredentials = ksqlCredentials
 	rules, masking, maskingErr := parseDataMasking(params.ConfigString("data_masking"))
 	if maskingErr != nil {
 		return Profile{}, connSecrets{}, maskingErr

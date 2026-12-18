@@ -138,6 +138,8 @@ func NormalizeOauthTokenSource(value string) string {
 // 凭据字段（SASL 密码、客户端私钥、SR 密码）不在此结构，见 connSecrets。
 type Profile struct {
 	ConnectClusters []ConnectCluster `json:"connectClusters,omitempty"`
+	// KsqlServers are the ksqlDB servers (ksqldb_servers setting).
+	KsqlServers []ConnectCluster `json:"ksqlServers,omitempty"`
 	// DataMasking is the kafbat-style masking config (data_masking setting);
 	// masking is its compiled form used by the scan loops.
 	DataMasking      []MaskingRule `json:"dataMasking,omitempty"`

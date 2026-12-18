@@ -205,6 +205,14 @@ func (h *pluginHandler) Handle(
 	case "kafka/connect/offsets/reset":
 		return h.connectCall(method, params)
 
+	// --- ksqlDB (kafbat /ksql parity) ---
+	case "kafka/ksql/servers/list",
+		"kafka/ksql/info",
+		"kafka/ksql/execute",
+		"kafka/ksql/streams/list",
+		"kafka/ksql/tables/list":
+		return h.ksqlCall(method, params)
+
 	// --- Kafbat parity：管理面扩展（admin_methods.go） ---
 	case "kafka/cluster/stats",
 		"kafka/topics/clone",

@@ -1,6 +1,7 @@
 import { ref } from "vue";
 import { connectMessages } from "./connectI18n";
 import { celMessages } from "./celI18n";
+import { ksqlMessages } from "./ksqlI18n";
 import { adminMessages } from "./adminI18n";
 
 export type WorkbenchLocale = "en" | "es" | "it" | "ja" | "pt-BR" | "zh-CN" | "zh-TW";
@@ -10,6 +11,7 @@ export const messages = {
     connect: connectMessages["en"],
     admin: adminMessages["en"],
     cel: celMessages["en"],
+    ksql: ksqlMessages["en"],
     hostApiUnavailable: "DBX Host API unavailable",
     connectionMissing: "Kafka connection context is not ready. Open this workbench from a connected Kafka connection.",
     readOnly: "Read only",
@@ -649,6 +651,7 @@ export const messages = {
     connect: connectMessages["zh-CN"],
     admin: adminMessages["zh-CN"],
     cel: celMessages["zh-CN"],
+    ksql: ksqlMessages["zh-CN"],
     hostApiUnavailable: "DBX Host API 不可用",
     connectionMissing: "Kafka 连接上下文未就绪，请从已连接的 Kafka 连接打开此工作台。",
     readOnly: "只读",
@@ -1288,6 +1291,7 @@ export const messages = {
     connect: connectMessages["zh-TW"],
     admin: adminMessages["zh-TW"],
     cel: celMessages["zh-TW"],
+    ksql: ksqlMessages["zh-TW"],
     hostApiUnavailable: "DBX Host API 不可用",
     connectionMissing: "Kafka 連線上下文未就緒，請從已連線的 Kafka 連線開啟此工作台。",
     readOnly: "唯讀",
@@ -1927,6 +1931,7 @@ export const messages = {
     connect: connectMessages["es"],
     admin: adminMessages["es"],
     cel: celMessages["es"],
+    ksql: ksqlMessages["es"],
     hostApiUnavailable: "La API Host de DBX no está disponible",
     connectionMissing: "El contexto de conexión Kafka no está listo. Abra este banco de trabajo desde una conexión Kafka activa.",
     readOnly: "Solo lectura",
@@ -2566,6 +2571,7 @@ export const messages = {
     connect: connectMessages["it"],
     admin: adminMessages["it"],
     cel: celMessages["it"],
+    ksql: ksqlMessages["it"],
     hostApiUnavailable: "API Host di DBX non disponibile",
     connectionMissing: "Il contesto di connessione Kafka non è pronto. Apri questo workbench da una connessione Kafka attiva.",
     readOnly: "Sola lettura",
@@ -3205,6 +3211,7 @@ export const messages = {
     connect: connectMessages["ja"],
     admin: adminMessages["ja"],
     cel: celMessages["ja"],
+    ksql: ksqlMessages["ja"],
     hostApiUnavailable: "DBX Host API を利用できません",
     connectionMissing: "Kafka 接続コンテキストが未準備です。接続済みの Kafka 接続からワークベンチを開いてください。",
     readOnly: "読み取り専用",
@@ -3844,6 +3851,7 @@ export const messages = {
     connect: connectMessages["pt-BR"],
     admin: adminMessages["pt-BR"],
     cel: celMessages["pt-BR"],
+    ksql: ksqlMessages["pt-BR"],
     hostApiUnavailable: "API Host do DBX indisponível",
     connectionMissing: "O contexto de conexão Kafka não está pronto. Abra este workbench a partir de uma conexão Kafka ativa.",
     readOnly: "Somente leitura",
