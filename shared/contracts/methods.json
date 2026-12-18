@@ -24,6 +24,7 @@
     "kafka/acls/create": { "keys": ["success"], "verifiable": false },
     "kafka/acls/delete": { "keys": ["matched"], "verifiable": false },
     "kafka/messages/produce": { "keys": ["topic", "partition", "offset", "timestamp"], "verifiable": false },
+    "kafka/messages/filter/test": { "keys": ["result"], "verifiable": false },
     "kafka/messages/consume": { "keys": ["messages", "scanned", "matched", "limited", "hasMore", "timedOut", "cancelled", "nextPartitionOffsets", "retentionTruncated"], "verifiable": false },
     "kafka/messages/consume/cancel": { "keys": ["success"], "verifiable": true, "params": "{\"connectionId\":\"c1\",\"consumeId\":\"contract-cancel-probe\"}" },
     "kafka/messages/export": { "keys": ["content", "filename", "contentType", "scanned", "matched", "exported", "hasMore", "retentionTruncated"], "verifiable": false },

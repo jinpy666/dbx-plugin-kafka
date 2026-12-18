@@ -381,6 +381,7 @@ describe("条件重置", () => {
     form.keyFilterText.value = "k";
     form.valueFilterText.value = "v";
     form.headerFilterText.value = "h";
+    form.celFilterText.value = "record.offset > 1";
     form.matchMode.value = "regex";
     form.addFieldFilter();
     form.timestampFrom.value = "2026-01-02T03:04";
@@ -408,6 +409,7 @@ describe("条件重置", () => {
     expect(form.keyFilterText.value).toBe("");
     expect(form.valueFilterText.value).toBe("");
     expect(form.headerFilterText.value).toBe("");
+    expect(form.celFilterText.value).toBe("");
     expect(form.matchMode.value).toBe("contains");
     expect(form.fieldFilters.value).toHaveLength(0);
     expect(form.timestampFrom.value).toBe("");
@@ -647,5 +649,14 @@ describe("预设", () => {
     routes["kafka/presets/remove"] = { error: { message: "nope" } };
     await form.removePreset("p1");
     expect(error).toHaveBeenCalledWith("nope");
+  });
+
+  it("sends the CEL smart filter without forcing matchMode and counts it as a filter", () => {
+    const form = makeForm();
+    form.celFilterText.value = '  record.value.status == "FAILED"  ';
+    const params = form.buildParams();
+    expect(params.celFilter).toBe('record.value.status == "FAILED"');
+    expect(params.matchMode).toBeUndefined();
+    expect(form.filterCount.value).toBe(1);
   });
 });
