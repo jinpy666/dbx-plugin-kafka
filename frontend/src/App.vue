@@ -33,6 +33,7 @@ const BrokersPanel = defineAsyncComponent(() => import("./components/BrokersPane
 const AclsPanel = defineAsyncComponent(() => import("./components/AclsPanel.vue"));
 const SchemasPanel = defineAsyncComponent(() => import("./components/SchemasPanel.vue"));
 const MonitorPanel = defineAsyncComponent(() => import("./components/MonitorPanel.vue"));
+const AdminPanel = defineAsyncComponent(() => import("./components/admin/AdminPanel.vue"));
 
 interface ConnectionSummary {
   name?: string;
@@ -44,7 +45,7 @@ interface ConnectionSummary {
   external_config?: Record<string, unknown>;
 }
 
-type PanelKey = "connect" | "messages" | "stream" | "produce" | "topics" | "groups" | "brokers" | "acls" | "schemas" | "monitor";
+type PanelKey = "connect" | "messages" | "stream" | "produce" | "topics" | "groups" | "brokers" | "acls" | "schemas" | "monitor" | "admin";
 
 const hostContext = ref<Record<string, unknown>>({});
 const appearance = ref(resolveAppearance());
@@ -76,6 +77,14 @@ const topicsError = ref("");
 const selectedTopic = ref("");
 const connectTopicFilter = ref("");
 const requestedGroup = ref("");
+const adminTopic = ref("");
+async function openAdminForTopic(topic: string) {
+  // 同一 topic 再次跳转也要重新触发 Admin 面板的预选（先清空再赋值）。
+  adminTopic.value = "";
+  await nextTick();
+  adminTopic.value = topic;
+  openPanel("admin");
+}
 function openConnectForTopic(topic: string) { connectTopicFilter.value = topic; openPanel("connect"); }
 function openConnectTopic(topic: string) { selectedTopic.value = topic; openPanel("messages"); }
 async function openConnectGroup(group: string) {
@@ -602,6 +611,7 @@ onBeforeUnmount(() => {
         <button type="button" :class="{ 'is-active': activePanel === 'acls' }" @click="openPanel('acls')">{{ t("tabs.acls") }}</button>
         <button type="button" :class="{ 'is-active': activePanel === 'schemas' }" @click="openPanel('schemas')">{{ t("tabs.schemas") }}</button>
         <button type="button" :class="{ 'is-active': activePanel === 'monitor' }" @click="openPanel('monitor')">{{ t("tabs.monitor") }}</button>
+        <button type="button" :class="{ 'is-active': activePanel === 'admin' }" @click="openPanel('admin')">{{ t("admin.tab") }}</button>
         <span class="tab-spacer" />
         <span v-if="selectedTopic" class="badge" :title="selectedTopic">{{ selectedTopic }}</span>
       </nav>
@@ -663,6 +673,7 @@ onBeforeUnmount(() => {
             @error="showError"
             @notify="showNotice"
             @open-connect="openConnectForTopic"
+            @open-admin="openAdminForTopic"
             @refresh="loadTopics"
           />
           <ConnectPanel v-if="hasVisited('connect')" v-show="activePanel === 'connect'" :can-write="canWrite" :can-delete="canDelete" :topic-filter="connectTopicFilter" @clear-filter="connectTopicFilter = ''" @open-topic="openConnectTopic" @open-group="openConnectGroup" @error="showError" @notify="showNotice" />
@@ -677,6 +688,17 @@ onBeforeUnmount(() => {
             :sr-provider="srProvider"
             @error="showError"
             @notify="showNotice"
+          />
+          <AdminPanel
+            v-if="hasVisited('admin')"
+            v-show="activePanel === 'admin'"
+            :topics="topics"
+            :can-write="canWrite"
+            :can-delete="canDelete"
+            :requested-topic="adminTopic"
+            @error="showError"
+            @notify="showNotice"
+            @topics-changed="loadTopics"
           />
           <MonitorPanel v-if="hasVisited('monitor')" v-show="activePanel === 'monitor'" @error="showError" @notify="showNotice" @alert="showError" />
           <AuditFeedPanel :items="auditItems" @clear="clearAuditFeed" />
