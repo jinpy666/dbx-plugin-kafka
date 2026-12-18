@@ -203,6 +203,30 @@ func (h *pluginHandler) Handle(
 	case "kafka/connect/offsets/reset":
 		return h.connectCall(method, params)
 
+	// --- Kafbat parity：管理面扩展（admin_methods.go） ---
+	case "kafka/cluster/stats",
+		"kafka/topics/clone",
+		"kafka/topics/recreate",
+		"kafka/topics/replication/update",
+		"kafka/topics/producers/list",
+		"kafka/topics/groups",
+		"kafka/topics/analysis/start",
+		"kafka/topics/analysis/status",
+		"kafka/topics/analysis/cancel",
+		"kafka/groups/lag",
+		"kafka/groups/offsets/delete",
+		"kafka/brokers/config/alter",
+		"kafka/brokers/logdirs",
+		"kafka/brokers/logdirs/move",
+		"kafka/quotas/list":
+		return h.adminCall(method, params)
+	case "kafka/quotas/upsert":
+		return h.quotaUpsert(params)
+	case "kafka/acls/template/create":
+		return h.aclTemplateCreate(params)
+	case "kafka/acls/csv/export", "kafka/acls/csv/sync":
+		return h.aclCSV(method, params)
+
 	case "kafka/brokers/list":
 		return h.brokersList(params)
 	case "kafka/brokers/config":

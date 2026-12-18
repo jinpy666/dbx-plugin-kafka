@@ -67,6 +67,25 @@
     "kafka/connect/connectors/delete": {"keys": ["success", "supported", "message"], "verifiable": false},
     "kafka/connect/connectors/action": {"keys": ["success", "supported", "message"], "verifiable": false},
     "kafka/connect/tasks/restart": {"keys": ["success", "supported", "message"], "verifiable": false},
-    "kafka/connect/offsets/reset": {"keys": ["success", "supported", "message"], "verifiable": false}
+    "kafka/connect/offsets/reset": {"keys": ["success", "supported", "message"], "verifiable": false},
+    "kafka/cluster/stats": { "keys": ["clusterId", "controller", "brokerCount", "topicCount", "internalTopicCount", "partitionCount", "onlinePartitionCount", "offlinePartitionCount", "underReplicatedPartitions", "replicaCount", "inSyncReplicaCount", "outOfSyncReplicaCount", "brokers"], "verifiable": false },
+    "kafka/topics/clone": { "keys": ["topic", "partitions", "replicationFactor", "config"], "verifiable": false },
+    "kafka/topics/recreate": { "keys": ["topic", "partitions", "replicationFactor", "config"], "verifiable": false },
+    "kafka/topics/replication/update": { "keys": ["topic", "replicationFactor", "assignments"], "verifiable": false },
+    "kafka/topics/producers/list": { "keys": ["producers", "errors"], "verifiable": false },
+    "kafka/topics/groups": { "keys": ["groups"], "verifiable": false },
+    "kafka/topics/analysis/start": { "keys": ["topic", "state", "scanned", "total", "percent", "startedAt", "finishedAt", "error", "result"], "verifiable": false },
+    "kafka/topics/analysis/status": { "keys": ["topic", "state", "scanned", "total", "percent", "startedAt", "finishedAt", "error", "result"], "verifiable": false },
+    "kafka/topics/analysis/cancel": { "keys": ["topic", "state", "scanned", "total", "percent", "startedAt", "finishedAt", "error", "result"], "verifiable": false },
+    "kafka/groups/lag": { "keys": ["groups"], "verifiable": false },
+    "kafka/groups/offsets/delete": { "keys": ["rows"], "verifiable": false },
+    "kafka/brokers/config/alter": { "keys": ["success"], "verifiable": false },
+    "kafka/brokers/logdirs": { "keys": ["logDirs"], "verifiable": false },
+    "kafka/brokers/logdirs/move": { "keys": ["success"], "verifiable": false },
+    "kafka/acls/template/create": { "keys": ["acls", "applied", "errors"], "verifiable": false },
+    "kafka/acls/csv/export": { "keys": ["content", "filename", "count"], "verifiable": false },
+    "kafka/acls/csv/sync": { "keys": ["toAdd", "toDelete", "applied", "errors"], "verifiable": false },
+    "kafka/quotas/list": { "keys": ["quotas"], "verifiable": false },
+    "kafka/quotas/upsert": { "keys": ["success"], "verifiable": false }
   }
 }

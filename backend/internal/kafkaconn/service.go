@@ -57,6 +57,9 @@ type Service struct {
 	// 停止按钮按 consumeId 提前中断扫描窗口。零值可用。
 	consumeCancels consumeCancelRegistry
 
+	// analyses 在途/已完成的 topic 全量分析（analysis.go）。零值可用。
+	analyses analysisRegistry
+
 	// testDiagSink 覆盖 connection/test 诊断输出目标（nil → stderr；单测
 	// 注入 buffer 断言脱敏摘要）。见 diag.go。
 	testDiagSink io.Writer
@@ -233,6 +236,7 @@ func (s *Service) Disconnect(connectionID string) {
 	}
 	s.Streams.StopAllForConnection(connectionID)
 	s.consumePoolCloseFor(connectionID)
+	s.analyses.cancelConnection(connectionID)
 
 	s.mu.Lock()
 	entry := s.conns[connectionID]
@@ -251,6 +255,7 @@ func (s *Service) CloseAll() {
 	s.Streams.StopAll()
 	s.Streams.Close() // 停空闲回收循环（§5.5 调度端，见 stream.go）
 	s.consumePoolCloseAll()
+	s.analyses.cancelAll()
 
 	s.mu.Lock()
 	entries := make([]*connEntry, 0, len(s.conns))
