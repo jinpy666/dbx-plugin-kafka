@@ -702,6 +702,14 @@
           "type": "textarea",
           "binding": "secret",
           "description": "Optional object keyed by Connect cluster name. Values: username, password, bearerToken, tlsCaCert, tlsClientCert, tlsClientKey. TLS values accept PEM or absolute server paths. Stored only in the DBX Secret Store."
+        },
+        {
+          "key": "data_masking",
+          "label": "Data masking rules (JSON)",
+          "type": "textarea",
+          "binding": "config",
+          "description": "Optional kafbat-style masking rules applied to message keys/values of matching topics before any filter, in browse, stream, export and MCP. Array of {type: MASK | REPLACE | REMOVE, fields or fieldsNamePattern, topicKeysPattern and/or topicValuesPattern, replacement, maskingCharsReplacement}. Patterns must match the whole name.",
+          "placeholder": "[{\"type\":\"MASK\",\"fields\":[\"email\",\"phone\"],\"topicValuesPattern\":\"customers.*\"}]"
         }
       ]
     },
@@ -907,6 +915,10 @@
             "connect_credentials": {
               "label": "Kafka Connect 凭据（JSON）",
               "description": "以 Connect 集群名为键的可选对象。取值：username、password、bearerToken、tlsCaCert、tlsClientCert、tlsClientKey。TLS 值接受 PEM 或服务器绝对路径。仅存于 DBX Secret Store。"
+            },
+            "data_masking": {
+              "label": "数据脱敏规则（JSON）",
+              "description": "可选的 kafbat 风格脱敏规则：在任何过滤之前，对匹配 topic 的消息 key/value 生效，覆盖浏览、流式、导出与 MCP。数组元素为 {type: MASK | REPLACE | REMOVE、fields 或 fieldsNamePattern、topicKeysPattern 和/或 topicValuesPattern、replacement、maskingCharsReplacement}。模式需匹配完整名称。"
             }
           }
         },
@@ -1109,6 +1121,10 @@
             "connect_credentials": {
               "label": "Kafka Connect 憑證（JSON）",
               "description": "以 Connect 叢集名為鍵的可選物件。取值：username、password、bearerToken、tlsCaCert、tlsClientCert、tlsClientKey。TLS 值接受 PEM 或伺服器絕對路徑。僅存於 DBX Secret Store。"
+            },
+            "data_masking": {
+              "label": "資料遮罩規則（JSON）",
+              "description": "可選的 kafbat 風格遮罩規則：在任何過濾之前，對符合 topic 的訊息 key/value 生效，涵蓋瀏覽、串流、匯出與 MCP。陣列元素為 {type: MASK | REPLACE | REMOVE、fields 或 fieldsNamePattern、topicKeysPattern 和/或 topicValuesPattern、replacement、maskingCharsReplacement}。模式需符合完整名稱。"
             }
           }
         },
@@ -1311,6 +1327,10 @@
             "connect_credentials": {
               "label": "Kafka Connect credentials (JSON)",
               "description": "Optional object keyed by Connect cluster name. Values: username, password, bearerToken, tlsCaCert, tlsClientCert, tlsClientKey. TLS values accept PEM or absolute server paths. Stored only in the DBX Secret Store."
+            },
+            "data_masking": {
+              "label": "Data masking rules (JSON)",
+              "description": "Optional kafbat-style masking rules applied to message keys/values of matching topics before any filter, in browse, stream, export and MCP. Array of {type: MASK | REPLACE | REMOVE, fields or fieldsNamePattern, topicKeysPattern and/or topicValuesPattern, replacement, maskingCharsReplacement}. Patterns must match the whole name."
             }
           }
         },
@@ -1513,6 +1533,10 @@
             "connect_credentials": {
               "label": "Credenciales de Kafka Connect (JSON)",
               "description": "Objeto opcional indexado por nombre de clúster Connect. Valores: username, password, bearerToken, tlsCaCert, tlsClientCert, tlsClientKey. Los valores TLS aceptan PEM o rutas absolutas del servidor. Se guarda solo en el Secret Store de DBX."
+            },
+            "data_masking": {
+              "label": "Reglas de enmascaramiento de datos (JSON)",
+              "description": "Reglas opcionales de enmascaramiento al estilo kafbat, aplicadas a claves/valores de los temas que coincidan antes de cualquier filtro, en navegación, streaming, exportación y MCP. Array de {type: MASK | REPLACE | REMOVE, fields o fieldsNamePattern, topicKeysPattern y/o topicValuesPattern, replacement, maskingCharsReplacement}. Los patrones deben coincidir con el nombre completo."
             }
           }
         },
@@ -1715,6 +1739,10 @@
             "connect_credentials": {
               "label": "Credenziali Kafka Connect (JSON)",
               "description": "Oggetto opzionale indicizzato per nome del cluster Connect. Valori: username, password, bearerToken, tlsCaCert, tlsClientCert, tlsClientKey. I valori TLS accettano PEM o percorsi assoluti del server. Salvato solo nel Secret Store di DBX."
+            },
+            "data_masking": {
+              "label": "Regole di mascheramento dati (JSON)",
+              "description": "Regole facoltative di mascheramento in stile kafbat, applicate a chiavi/valori dei topic corrispondenti prima di qualsiasi filtro, in navigazione, streaming, esportazione e MCP. Array di {type: MASK | REPLACE | REMOVE, fields o fieldsNamePattern, topicKeysPattern e/o topicValuesPattern, replacement, maskingCharsReplacement}. I pattern devono corrispondere al nome completo."
             }
           }
         },
@@ -1917,6 +1945,10 @@
             "connect_credentials": {
               "label": "Kafka Connect 認証情報 (JSON)",
               "description": "Connect クラスター名をキーとする任意のオブジェクト。値: username、password、bearerToken、tlsCaCert、tlsClientCert、tlsClientKey。TLS 値は PEM またはサーバー上の絶対パスを指定できます。DBX Secret Store にのみ保存されます。"
+            },
+            "data_masking": {
+              "label": "データマスキングルール (JSON)",
+              "description": "任意の kafbat 形式マスキングルール。一致するトピックのメッセージキー/値に、どのフィルターよりも先に適用されます (閲覧、ストリーム、エクスポート、MCP)。{type: MASK | REPLACE | REMOVE、fields または fieldsNamePattern、topicKeysPattern と/または topicValuesPattern、replacement、maskingCharsReplacement} の配列。パターンは名前全体に一致する必要があります。"
             }
           }
         },
@@ -2119,6 +2151,10 @@
             "connect_credentials": {
               "label": "Credenciais do Kafka Connect (JSON)",
               "description": "Objeto opcional indexado pelo nome do cluster Connect. Valores: username, password, bearerToken, tlsCaCert, tlsClientCert, tlsClientKey. Valores TLS aceitam PEM ou caminhos absolutos do servidor. Armazenado apenas no Secret Store do DBX."
+            },
+            "data_masking": {
+              "label": "Regras de mascaramento de dados (JSON)",
+              "description": "Regras opcionais de mascaramento no estilo kafbat, aplicadas a chaves/valores dos tópicos correspondentes antes de qualquer filtro, em navegação, streaming, exportação e MCP. Array de {type: MASK | REPLACE | REMOVE, fields ou fieldsNamePattern, topicKeysPattern e/ou topicValuesPattern, replacement, maskingCharsReplacement}. Os padrões devem corresponder ao nome completo."
             }
           }
         },

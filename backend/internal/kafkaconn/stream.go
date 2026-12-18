@@ -195,6 +195,8 @@ type streamSession struct {
 	cancel context.CancelFunc
 	// schemaClient 非 nil 时按 req.Schema 挂载 SR 解码（StartStream 时构建）。
 	schemaClient *schemaRegistryClient
+	// masker applies the connection's data masking to this topic (nil = none).
+	masker *topicMasker
 
 	mu                 sync.Mutex
 	ring               *ringBuffer
@@ -386,6 +388,7 @@ func (s *Service) buildStreamSession(sessionID string, profile Profile, params C
 		ctx:                 sessionCtx,
 		cancel:              cancel,
 		schemaClient:        schemaClient,
+		masker:              profile.masking.forTopic(topic),
 		ring:                newRingBuffer(StreamRingCapacity),
 		partitionOffsets:    map[int32]int64{},
 		lastActivityUnixMs:  now,
@@ -661,6 +664,7 @@ func (r *StreamRegistry) runLoop(session *streamSession) {
 		r.emitError(session, err.Error())
 		return
 	}
+	masker := session.masker
 	smartFilter, err := compileCelFilter(session.req.CelFilter)
 	if err != nil {
 		r.emitError(session, err.Error())
@@ -749,9 +753,6 @@ func (r *StreamRegistry) runLoop(session *streamSession) {
 			nextPartitionOffset(session.partitionOffsets, record)
 			session.mu.Unlock()
 
-			if !recordMatches(session.req, matcher, record) {
-				continue
-			}
 			value := record.Value
 			decoded := false
 			decodeErr := ""
@@ -778,6 +779,22 @@ func (r *StreamRegistry) runLoop(session *streamSession) {
 					info.Subject = firstNonEmpty(info.Subject, trimSpace(session.req.Schema.Subject))
 					recordSchemaInfo = &info
 				}
+			}
+			// Masking runs before every filter so filters can't probe masked data.
+			if masker != nil {
+				masked := *record
+				if masker.masksKey() {
+					masked.Key = masker.maskKey(record.Key)
+				}
+				if masker.masksValue() && record.Value != nil {
+					ensureValueDecoded()
+					value = masker.maskValue(value)
+					masked.Value = value
+				}
+				record = &masked
+			}
+			if !recordMatches(session.req, matcher, record) {
+				continue
 			}
 			if fieldFiltersNeedValue(session.req.FieldFilters) {
 				ensureValueDecoded()
