@@ -33,7 +33,8 @@ the other milestones remain in scope for subsequent releases.
 | Backend masking across browse/stream/export/MCP (kafbat MASK/REPLACE/REMOVE rules, applied before every filter) | Implemented | `masking_test.go` (kafbat policy cases); live run on apache/kafka 4.3.1: masked key/value in consume, export and stream, text/key/CEL/field filters cannot match masked content, invalid config rejected at connect |
 | Schema browse/register/compatibility/delete and current codecs | Existing; reference comparison pending | Existing suites |
 | Remaining Schema Registry auth, references and subject strategies | Pending | Schema milestone |
-| Built-in numeric/UUID/MessagePack, raw/file Protobuf and internal/MM2 SerDes | Pending | Codec milestone; golden input/output comparison |
+| Built-in key/value SerDes: hex, base64, int32/int64/uint32/uint64, UUID binary, MessagePack, raw Protobuf, embedded Avro, `__consumer_offsets` | Implemented | `serde_test.go` (golden inputs); live run on apache/kafka 4.3.1 incl. `__consumer_offsets` commit and group-metadata records |
+| Protobuf file SerDe (local .proto files) and MirrorMaker 2 internal SerDes | Pending | Codec milestone |
 | Custom Java SerDe JAR compatibility | Pending | Optional managed JVM; v1.5.0 SerDe API fixtures |
 | ksqlDB queries, commands and stream/table browsing | Pending | Integration milestone; real disposable ksqlDB required |
 | Cloud authentication/managed service gaps | Pending | Compare stable-reference providers; local mocks are insufficient for cloud acceptance |

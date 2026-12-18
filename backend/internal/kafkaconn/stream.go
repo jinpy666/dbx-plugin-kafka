@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -675,6 +676,11 @@ func (r *StreamRegistry) runLoop(session *streamSession) {
 		r.emitError(session, err.Error())
 		return
 	}
+	keySerde, valueSerde, err := consumeSerdes(session.req)
+	if err != nil {
+		r.emitError(session, err.Error())
+		return
+	}
 	decompressMethod, err := normalizeDecompressMethod(session.req.Decompression)
 	if err != nil {
 		r.emitError(session, err.Error())
@@ -753,6 +759,18 @@ func (r *StreamRegistry) runLoop(session *streamSession) {
 			nextPartitionOffset(session.partitionOffsets, record)
 			session.mu.Unlock()
 
+			// Key SerDe first: masking and filters see the deserialized key.
+			rawKey := record.Key
+			keyErr := ""
+			if keySerde != "" && record.Key != nil {
+				if out, serdeErr := deserialize(keySerde, record.Key, nil, true); serdeErr != nil {
+					keyErr = "key " + keySerde + ": " + serdeErr.Error()
+				} else {
+					keyed := *record
+					keyed.Key = out
+					record = &keyed
+				}
+			}
 			value := record.Value
 			decoded := false
 			decodeErr := ""
@@ -764,6 +782,13 @@ func (r *StreamRegistry) runLoop(session *streamSession) {
 				}
 				valueDecoded = true
 				value, decoded, decodeErr = decodeConsumeValue(record.Value, decodeMethod, decompressMethod)
+				if valueSerde != "" && decodeErr == "" {
+					if out, serdeErr := deserialize(valueSerde, value, rawKey, false); serdeErr != nil {
+						decodeErr = valueSerde + ": " + serdeErr.Error()
+					} else {
+						value, decoded = out, true
+					}
+				}
 				if schemaDec != nil {
 					out, info, schemaErr := schemaDec.decode(session.ctx, value)
 					if schemaErr != nil {
@@ -821,6 +846,9 @@ func (r *StreamRegistry) runLoop(session *streamSession) {
 			ensureValueDecoded()
 			// 流式会话是工作台路径：保持 valueText/valueBase64 双通道（评审
 			// H-1 的 skipValueBase64 仅用于 digest 一次性消费）。
+			if keyErr != "" {
+				decodeErr = strings.TrimPrefix(decodeErr+"; "+keyErr, "; ")
+			}
 			msg := messageFromRecordWithSchema(record, value, decoded, decodeErr, false, recordSchemaInfo, false)
 			wire := consumeWireSizeBytes(msg)
 			if streamBatchShouldFlush(len(batch), batchBytes, wire) {
