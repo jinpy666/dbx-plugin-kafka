@@ -104,6 +104,28 @@ func TestHandleDispatchMatrix(t *testing.T) {
 		{"kafka/acls/create", `{}`, domainGate},
 		{"kafka/acls/delete", `{}`, domainGate},
 
+		{"kafka/cluster/stats", `{}`, domainGate},
+		{"kafka/topics/clone", `{}`, domainGate},
+		{"kafka/topics/recreate", `{}`, domainGate},
+		{"kafka/topics/replication/update", `{}`, domainGate},
+		{"kafka/topics/producers/list", `{}`, domainGate},
+		{"kafka/topics/groups", `{}`, domainGate},
+		{"kafka/topics/analysis/start", `{}`, domainGate},
+		{"kafka/topics/analysis/status", `{}`, domainGate},
+		{"kafka/topics/analysis/status", `{"connectionId":"c1","topic":"orders"}`, 0}, // 无任务 → state=none
+		{"kafka/topics/analysis/cancel", `{}`, domainGate},
+		{"kafka/groups/lag", `{}`, domainGate},
+		{"kafka/groups/offsets/delete", `{}`, domainGate},
+		{"kafka/brokers/config/alter", `{}`, domainGate},
+		{"kafka/brokers/logdirs", `{}`, domainGate},
+		{"kafka/brokers/logdirs/move", `{}`, domainGate},
+		{"kafka/acls/template/create", `{}`, domainGate},
+		{"kafka/acls/template/create", `{"connectionId":"c1","kind":"consumer","principal":"User:app","topics":["orders"],"dryRun":true}`, 0},
+		{"kafka/acls/csv/export", `{}`, domainGate},
+		{"kafka/acls/csv/sync", `{}`, domainGate},
+		{"kafka/quotas/list", `{}`, domainGate},
+		{"kafka/quotas/upsert", `{}`, domainGate},
+
 		{"kafka/messages/produce", `{}`, domainGate},
 		{"kafka/messages/consume", `{}`, domainGate},
 		{"kafka/messages/consume/cancel", `{}`, domainGate},                                    // 缺 connectionId/consumeId
