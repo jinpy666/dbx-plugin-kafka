@@ -55,6 +55,7 @@
     "kafka/schema/delete": { "keys": ["deletedVersions"], "verifiable": false },
     "kafka/schema/delete/version": { "keys": ["deletedVersions"], "verifiable": false },
     "kafka/connect/clusters/list": {"keys": ["clusters"], "verifiable": false},
+    "kafka/connect/overview": {"keys": ["clusters", "connectors"], "verifiable": false},
     "kafka/connect/test": {"keys": ["version", "commit", "kafkaClusterId"], "verifiable": false},
     "kafka/connect/connectors/list": {"keys": ["connectors"], "verifiable": false},
     "kafka/connect/connectors/get": {"keys": ["connector"], "verifiable": false},

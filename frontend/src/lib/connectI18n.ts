@@ -14,6 +14,7 @@ const en = {
   topic: "Topics", group: "Consumer group", topicFilter: "Connectors for topic: {topic}", allTopics: "Show all topics",
   errorClass: "Error class (inspect restricted worker logs for full details)", done: "Kafka Connect operation completed",
   connected: "Kafka Connect {version}", configObject: "Configuration must be a JSON object with string values.",
+  allClusters: "All clusters", overview: "Clusters overview", version: "Version", connectorClass: "Class", failedConnectors: "Failed connectors", failedTasks: "Failed tasks", connectors: "Connectors", exportCsv: "Export CSV", clusterColumn: "Cluster", unreachable: "Unreachable: {error}", exported: "Exported {count} connectors",
 };
 export const connectMessages = {
   en,
@@ -32,6 +33,7 @@ export const connectMessages = {
     topic: "Topic", group: "消费组", topicFilter: "Topic {topic} 的连接器", allTopics: "显示全部 Topic",
     errorClass: "错误类（完整详情请查看受限的 worker 日志）", done: "Kafka Connect 操作完成",
     connected: "Kafka Connect {version}", configObject: "配置必须是字符串值的 JSON 对象。",
+    allClusters: "全部集群", overview: "集群概览", version: "版本", connectorClass: "类", failedConnectors: "失败连接器", failedTasks: "失败任务", connectors: "连接器", exportCsv: "导出 CSV", clusterColumn: "集群", unreachable: "不可达：{error}", exported: "已导出 {count} 个连接器",
   },
   "zh-TW": {
     title: "Kafka Connect", cluster: "Connect 叢集", test: "測試連線", create: "建立連接器",
@@ -48,6 +50,7 @@ export const connectMessages = {
     topic: "Topic", group: "消費組", topicFilter: "Topic {topic} 的連接器", allTopics: "顯示全部 Topic",
     errorClass: "錯誤類別（完整詳情請查看受限的 worker 日誌）", done: "Kafka Connect 操作完成",
     connected: "Kafka Connect {version}", configObject: "設定必須是字串值的 JSON 物件。",
+    allClusters: "全部叢集", overview: "叢集概覽", version: "版本", connectorClass: "類別", failedConnectors: "失敗連接器", failedTasks: "失敗任務", connectors: "連接器", exportCsv: "匯出 CSV", clusterColumn: "叢集", unreachable: "無法連線：{error}", exported: "已匯出 {count} 個連接器",
   },
   es: {
     title: "Kafka Connect", cluster: "Clúster Connect", test: "Probar conexión", create: "Crear conector",
@@ -64,6 +67,7 @@ export const connectMessages = {
     topic: "Temas", group: "Grupo de consumidores", topicFilter: "Conectores del tema: {topic}", allTopics: "Mostrar todos los temas",
     errorClass: "Clase de error (consulta los logs restringidos del worker para más detalles)", done: "Operación de Kafka Connect completada",
     connected: "Kafka Connect {version}", configObject: "La configuración debe ser un objeto JSON con valores de cadena.",
+    allClusters: "Todos los clústeres", overview: "Resumen de clústeres", version: "Versión", connectorClass: "Clase", failedConnectors: "Conectores con fallo", failedTasks: "Tareas con fallo", connectors: "Conectores", exportCsv: "Exportar CSV", clusterColumn: "Clúster", unreachable: "No accesible: {error}", exported: "{count} conectores exportados",
   },
   it: {
     title: "Kafka Connect", cluster: "Cluster Connect", test: "Verifica connessione", create: "Crea connettore",
@@ -80,6 +84,7 @@ export const connectMessages = {
     topic: "Topic", group: "Gruppo di consumatori", topicFilter: "Connettori per il topic: {topic}", allTopics: "Mostra tutti i topic",
     errorClass: "Classe di errore (consulta i log riservati del worker per i dettagli)", done: "Operazione Kafka Connect completata",
     connected: "Kafka Connect {version}", configObject: "La configurazione deve essere un oggetto JSON con valori stringa.",
+    allClusters: "Tutti i cluster", overview: "Panoramica cluster", version: "Versione", connectorClass: "Classe", failedConnectors: "Connettori in errore", failedTasks: "Task in errore", connectors: "Connettori", exportCsv: "Esporta CSV", clusterColumn: "Cluster", unreachable: "Non raggiungibile: {error}", exported: "{count} connettori esportati",
   },
   ja: {
     title: "Kafka Connect", cluster: "Connect クラスター", test: "接続テスト", create: "コネクターを作成",
@@ -96,6 +101,7 @@ export const connectMessages = {
     topic: "トピック", group: "コンシューマーグループ", topicFilter: "トピック {topic} のコネクター", allTopics: "すべてのトピックを表示",
     errorClass: "エラークラス（詳細は制限付きワーカーログを確認）", done: "Kafka Connect 操作が完了しました",
     connected: "Kafka Connect {version}", configObject: "設定は文字列値の JSON オブジェクトである必要があります。",
+    allClusters: "すべてのクラスター", overview: "クラスター概要", version: "バージョン", connectorClass: "クラス", failedConnectors: "失敗したコネクター", failedTasks: "失敗したタスク", connectors: "コネクター", exportCsv: "CSV をエクスポート", clusterColumn: "クラスター", unreachable: "接続できません: {error}", exported: "{count} 件のコネクターをエクスポートしました",
   },
   "pt-BR": {
     title: "Kafka Connect", cluster: "Cluster Connect", test: "Testar conexão", create: "Criar conector",
@@ -112,5 +118,6 @@ export const connectMessages = {
     topic: "Tópicos", group: "Grupo de consumidores", topicFilter: "Conectores do tópico: {topic}", allTopics: "Mostrar todos os tópicos",
     errorClass: "Classe de erro (consulte os logs restritos do worker para detalhes)", done: "Operação do Kafka Connect concluída",
     connected: "Kafka Connect {version}", configObject: "A configuração deve ser um objeto JSON com valores string.",
+    allClusters: "Todos os clusters", overview: "Visão geral dos clusters", version: "Versão", connectorClass: "Classe", failedConnectors: "Conectores com falha", failedTasks: "Tarefas com falha", connectors: "Conectores", exportCsv: "Exportar CSV", clusterColumn: "Cluster", unreachable: "Inacessível: {error}", exported: "{count} conectores exportados",
   },
 };

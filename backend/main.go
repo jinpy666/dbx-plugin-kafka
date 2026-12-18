@@ -176,6 +176,8 @@ func (h *pluginHandler) Handle(
 
 	case "kafka/connect/clusters/list":
 		return h.connectCall(method, params)
+	case "kafka/connect/overview":
+		return h.connectCall(method, params)
 	case "kafka/connect/test":
 		return h.connectCall(method, params)
 	case "kafka/connect/connectors/list":

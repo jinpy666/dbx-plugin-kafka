@@ -101,6 +101,13 @@ def main():
             assert failed["topics"] == ["dbx-connect-events"]
             assert failed["consumerGroup"] == "connect-" + broken
             print("PASS C5: task failure isolation and topic/group links", flush=True)
+            overview = call("overview")
+            stats = overview["clusters"][0]
+            assert stats["name"] == "local" and stats["version"] and not stats.get("error"), stats
+            assert stats["connectorsCount"] == 2 and stats["failedTasksCount"] >= 1, stats
+            assert {row["name"] for row in overview["connectors"]} == {source, broken}
+            assert all(row["cluster"] == "local" and row["connectorClass"] for row in overview["connectors"])
+            print("PASS C5b: all-clusters overview with stats and connector classes", flush=True)
             connection["external_config"]["read_only"] = True
             client.request("connection/connect", lifecycle_params(connection))
             try:
