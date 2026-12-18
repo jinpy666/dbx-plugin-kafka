@@ -19,6 +19,7 @@ the other milestones remain in scope for subsequent releases.
 | Connector/plugin/config discovery, validation, create/update/delete | Implemented | `smoke_connect.py` C2/C3/C7; real worker acceptance must pass |
 | Connector and task status, failed task isolation | Implemented | `connect_test.go`; `smoke_connect.py` C5 |
 | Pause/resume/stop and restart variants, task restart, offsets reset | Implemented | `connect_test.go`; `smoke_connect.py` C4/C7 |
+| All-clusters overview (worker version, connector/task and failure counts), cross-cluster connector list with class, search, sort and CSV export | Implemented | `connect_overview_test.go`; `ConnectPanel.spec.ts`; `smoke_connect.py` C5b |
 | Connector/topic/group navigation | Implemented | `ConnectPanel.spec.ts`; browser walkthrough |
 | Read-only, destructive confirmation, redaction/audit | Implemented | `connect_test.go`; `ConnectPanel.spec.ts`; `smoke_connect.py` C6 |
 | Topic/broker/group/config/ACL inspection and baseline mutations | Existing; reference comparison pending | Existing suites; check reference behaviors before claiming parity |

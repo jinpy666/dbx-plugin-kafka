@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"unicode"
 )
 
@@ -79,7 +78,9 @@ type ConnectConnector struct {
 	Tasks         []ConnectTask `json:"tasks"`
 	Topics        []string      `json:"topics"`
 	ConsumerGroup string        `json:"consumerGroup,omitempty"`
-	Error         string        `json:"error,omitempty"`
+	// ConnectorClass is connector.class from the connector config (kafbat FullConnectorInfo.connectorClass).
+	ConnectorClass string `json:"connectorClass,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 type connectClient struct {
@@ -377,6 +378,7 @@ func (c *connectClient) connector(ctx context.Context, name string) ConnectConne
 		}
 		return row
 	}
+	row.ConnectorClass = config["connector.class"]
 	sensitive := c.sensitiveKeys(ctx, config)
 	// A failure trace can include secrets derived by ConfigProviders rather than literal config.
 	// Keep the error class/first line only; mask it if it resembles credential-bearing text.
@@ -465,6 +467,9 @@ func (s *Service) ConnectCall(ctx context.Context, method string, req ConnectReq
 	if method == "kafka/connect/clusters/list" {
 		return map[string]any{"clusters": profile.ConnectClusters}, nil
 	}
+	if method == "kafka/connect/overview" {
+		return connectOverview(ctx, entry)
+	}
 	var cluster ConnectCluster
 	found := false
 	for _, candidate := range profile.ConnectClusters {
@@ -516,18 +521,11 @@ func (s *Service) ConnectCall(ctx context.Context, method string, req ConnectReq
 			}
 		}
 	}
-	client, err := newConnectClient(cluster, entry.secrets.ConnectCredentials[cluster.Name])
+	client, err := entry.connectClientFor(cluster)
 	if err != nil {
 		return nil, err
 	}
 	defer client.http.CloseIdleConnections()
-	if entry.target.Proxy != nil {
-		dialer, dialErr := entry.runtimeProxyDialer(nil)
-		if dialErr != nil {
-			return nil, errors.New("Kafka Connect proxy route is invalid")
-		}
-		client.http.Transport.(*http.Transport).DialContext = dialer
-	}
 	ctx, cancel := context.WithTimeout(ctx, adminTimeout)
 	defer cancel()
 	switch method {
@@ -542,31 +540,10 @@ func (s *Service) ConnectCall(ctx context.Context, method string, req ConnectReq
 		}
 		return map[string]any{"version": version.Version, "commit": version.Commit, "kafkaClusterId": version.KafkaClusterID}, nil
 	case "kafka/connect/connectors/list":
-		names := []string{}
-		if err := client.request(ctx, "GET", "/connectors", nil, &names); err != nil {
+		rows, err := client.listConnectors(ctx)
+		if err != nil {
 			return nil, err
 		}
-		if len(names) > 2000 {
-			return nil, errors.New("Kafka Connect has more than 2000 connectors; narrow the configured cluster")
-		}
-		rows := make([]ConnectConnector, len(names))
-		var wg sync.WaitGroup
-		jobs := make(chan int)
-		for i := 0; i < min(8, len(names)); i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for index := range jobs {
-					rows[index] = client.connector(ctx, names[index])
-				}
-			}()
-		}
-		for i := range names {
-			jobs <- i
-		}
-		close(jobs)
-		wg.Wait()
-		sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
 		return map[string]any{"connectors": rows}, nil
 	case "kafka/connect/connectors/get":
 		if _, err := connectSegment(req.Connector); err != nil {
