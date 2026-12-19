@@ -260,7 +260,7 @@ onBeforeUnmount(() => { disposed = true; loadSequence++; editorSequence++; confi
             <th><button type="button" class="sort-button" @click="sortBy('tasks')">{{ t('connect.tasks') }}{{ sortMark('tasks') }}</button></th>
           </tr></thead>
           <tbody>
-            <tr v-for="row in visible" :key="row.name" :class="{ 'is-selected': selectedName === row.name }">
+            <tr v-for="row in visible" :key="isAll ? `${row.cluster}/${row.name}` : row.name" :class="{ 'is-selected': selectedName === row.name }">
               <td><button type="button" class="connector-name" @click="selectRow(row)">{{ row.name }}</button><p v-if="row.error" role="status">{{ row.error }}</p></td>
               <td v-if="isAll">{{ row.cluster }}</td>
               <td :title="row.connectorClass">{{ shortClass(row.connectorClass) }}</td>
