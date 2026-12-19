@@ -16,7 +16,7 @@
   "source": "https://github.com/jinpy666/dbx-plugin-kafka",
   "homepage": "https://github.com/jinpy666/dbx-plugin-kafka",
   "license": "MIT",
-  "releaseNotes": "正式版（0.1.60）。相对 v0.1.59：依赖例行升级——@lucide/vue 1.48.0 → 1.87.0、@codemirror/commands 6.11.1 → 6.11.2、franz-go kmsg 1.15.1 → 1.15.3、franz-go sasl/kerberos 1.1.0 → 1.1.1；其余功能与协议无变更。（#95、#96、#97、#98）",
+  "releaseNotes": "预发布版（0.1.61-beta.1）。相对 v0.1.60：kafbat/kafka-ui 功能对齐（#103，经 #104 rebase 落地）——新增 Kafka 管理面板（集群统计、topic 克隆/重建/副本数变更/生产者/分区分析、消费组 lag 与 offset 删除、broker 配置与日志目录迁移、ACL 模板与 CSV 导出/同步、quota）；消息内置 key/value SerDes（12 种）、kafbat 风格数据脱敏、CEL 智能过滤器与表达式测试；ksqlDB 标签页（语句执行/流表浏览）；Prometheus 指标标签页（抓取/图表/导出/Pushgateway）；Connect 全集群总览（同名连接器行键消歧）。协议新增 33 个方法契约、连接表单新增 5 个可选字段；MCP consume 工具新增 SerDe/CEL 参数。依赖例行升级：x/net 0.65.0、smithy-go 1.30.0、@codemirror/view 6.44.3、@lucide/vue 1.90.0；新增 cel.dev/cel-go 0.32.0。（#99、#100、#101、#102、#103、#104）",
   "localizations": {
     "zh-CN": {
       "name": "Kafka Studio",
