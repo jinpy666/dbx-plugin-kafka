@@ -1871,7 +1871,12 @@ MCP 专项收口轮：第七轮代码之后对在跑 dev 集群（127.0.0.1:9092
   `go vet` 与全包 `go test` 通过；MCP stdio smoke 13 PASS / 6 SKIP；`.dbxp`
   打包成功。
 
-### 0.1.61（预发版 kafka-v0.1.61-beta.1 = 3a24894，2026-12-19；补测修复随 kafka-v0.1.61-beta.2，2026-12-20；正式版待发）
+### 0.1.61（预发版 kafka-v0.1.61-beta.1 = 3a24894，2026-12-19；补测修复随 kafka-v0.1.61-beta.2 = 82aea1e，2026-12-20；正式版 kafka-v0.1.61，2026-12-20）
+
+**转正**（2026-12-20）：沿用历史流程，插件代码与 `kafka-v0.1.61-beta.2` 完全一致，只改版本号
+（`manifest.json`）与 `.dbx-store.json` 正式版发布说明并更新本节；main CI 全绿后打 annotated tag
+`kafka-v0.1.61` 发布正式版。beta.2 的已知遗留（外部删除重建、`topics/clone` 不做就绪确认、
+`TERMINATE QUERY <id>` 非官方语法）随正式版如实保留，见下方「beta.2 修复后的遗留」。
 
 **范围**：kafbat / kafka-ui 功能对齐，#99–#104。dependabot #99–#102 rebase
 merge；#103 关闭未合并——fork 分支在 dependabot 合并后冲突且维护者无推送
