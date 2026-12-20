@@ -38,7 +38,10 @@ const parsed = computed(() => {
     if (rest[0]?.toUpperCase() === "IF" && rest[1]?.toUpperCase() === "EXISTS") rest = rest.slice(2);
     target = (rest[0] ?? "").replace(/`/g, "");
   } else if (keyword === "TERMINATE") {
-    target = (words[1] ?? "").replace(/`/g, "");
+    let rest = words.slice(1);
+    // `TERMINATE QUERY <id>`: QUERY is only a modifier; the object to confirm is the id (backend classifier parity).
+    if (rest.length > 1 && rest[0]?.toUpperCase() === "QUERY") rest = rest.slice(1);
+    target = (rest[0] ?? "").replace(/`/g, "");
   }
   const destroy = keyword === "DROP" || keyword === "TERMINATE";
   return { keyword, write: !!keyword && !READ_KEYWORDS.has(keyword), destroy, target };

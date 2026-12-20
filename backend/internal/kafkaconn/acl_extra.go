@@ -15,10 +15,13 @@ package kafkaconn
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
@@ -162,21 +165,102 @@ func (s *Service) CreateACLTemplate(ctx context.Context, req ACLTemplateRequest)
 		s.emitAuditSource(req.Source, req.ConnectionID, "acls-template-create", target, "blocked", err.Error())
 		return nil, err
 	}
-	var errs []string
+	var errs, unconfirmed []string
 	err = s.withAdmin(req.ConnectionID, func(client *kgo.Client) error {
-		errs = createACLBindings(ctx, kadm.NewClient(client), bindings)
+		admin := kadm.NewClient(client)
+		errs = createACLBindings(ctx, admin, bindings)
+		if len(errs) == 0 {
+			unconfirmed = awaitACLBindings(ctx, admin, bindings)
+		}
 		return nil
 	})
 	if err != nil {
 		s.emitAuditSource(req.Source, req.ConnectionID, "acls-template-create", target, "error", err.Error())
 		return nil, err
 	}
+	// applied 只在每条绑定都创建成功、且回读可见时为 true：broker 接受
+	// CreateACLs 不等于 ACL 生效（未启 authorizer 的集群会静默接受或直接
+	// 报 SECURITY_DISABLED），以回读结果为准。
+	errs = append(errs, unconfirmed...)
+	applied := len(errs) == 0
 	state := "success"
-	if len(errs) > 0 {
+	if !applied {
 		state = "error"
 	}
 	s.emitAuditSource(req.Source, req.ConnectionID, "acls-template-create", target, state, sprintf("acls=%d failed=%d", len(bindings), len(errs)))
-	return map[string]any{"acls": bindings, "applied": true, "errors": nonNilStrings(errs)}, nil
+	return map[string]any{"acls": bindings, "applied": applied, "errors": nonNilStrings(errs)}, nil
+}
+
+// 模板落地后的回读校验预算：authorizer 变更在集群内异步传播（ZK 版靠
+// watcher），在预算内轮询到全部可见为止。
+var (
+	aclVerifyWait = 5 * time.Second
+	aclVerifyPoll = 200 * time.Millisecond
+)
+
+// awaitACLBindings 回读校验：轮询 DescribeACLs 直到 wanted 全部可见，返回
+// 仍未确认的绑定及原因（`<CSV 行>: <原因>`，空 = 全部生效）。
+func awaitACLBindings(ctx context.Context, admin *kadm.Client, wanted []ACLBinding) []string {
+	return pollACLBindings(ctx, wanted, aclVerifyWait, aclVerifyPoll, func(ctx context.Context) ([]ACLBinding, error) {
+		return listAllACLs(ctx, admin)
+	})
+}
+
+// pollACLBindings 回读轮询骨架（读取函数与预算可注入）：直到现状覆盖
+// wanted 全部为止；预算用尽或回读终态失败时，返回仍未见到的绑定及原因。
+func pollACLBindings(ctx context.Context, wanted []ACLBinding, wait, poll time.Duration, read func(context.Context) ([]ACLBinding, error)) []string {
+	deadline := time.Now().Add(wait)
+	for {
+		existing, err := read(ctx)
+		if err == nil {
+			missing := missingACLBindings(wanted, existing)
+			if len(missing) == 0 {
+				return nil
+			}
+			if !time.Now().Add(poll).Before(deadline) {
+				return aclUnconfirmedErrors(missing, "created but not present when read back (the cluster accepted the request but does not enforce ACLs)")
+			}
+		} else if aclVerifyTerminal(err) || !time.Now().Add(poll).Before(deadline) {
+			return aclUnconfirmedErrors(wanted, "not confirmed: "+err.Error())
+		}
+		select {
+		case <-ctx.Done():
+			return aclUnconfirmedErrors(wanted, "not confirmed: "+ctx.Err().Error())
+		case <-time.After(poll):
+		}
+	}
+}
+
+// aclVerifyTerminal 回读失败是否无需重试：SECURITY_DISABLED 表示集群没开
+// authorizer，重试无意义；其余错误（限流、超时、加载中）可能瞬态，交给预算
+// 内轮询。
+func aclVerifyTerminal(err error) bool {
+	var kafkaErr *kerr.Error
+	return errors.As(err, &kafkaErr) && kafkaErr.Code == kerr.SecurityDisabled.Code
+}
+
+// missingACLBindings 纯函数：wanted 里尚未出现在 existing 的绑定（保持原
+// 顺序）。
+func missingACLBindings(wanted, existing []ACLBinding) []ACLBinding {
+	have := make(map[string]bool, len(existing))
+	for _, b := range existing {
+		have[aclCSVLine(b)] = true
+	}
+	var missing []ACLBinding
+	for _, b := range wanted {
+		if !have[aclCSVLine(b)] {
+			missing = append(missing, b)
+		}
+	}
+	return missing
+}
+
+func aclUnconfirmedErrors(bindings []ACLBinding, reason string) []string {
+	errs := make([]string, 0, len(bindings))
+	for _, b := range bindings {
+		errs = append(errs, aclCSVLine(b)+": "+reason)
+	}
+	return errs
 }
 
 func createACLBindings(ctx context.Context, admin *kadm.Client, bindings []ACLBinding) []string {

@@ -6,6 +6,7 @@ package kafkaconn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"reflect"
@@ -15,7 +16,9 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 func strp(s string) *string { return &s }
@@ -207,6 +210,98 @@ func TestACLCSVRoundTripAndDiff(t *testing.T) {
 	}
 }
 
+// 0.1.61 补测回归：acls/template/create 的 applied 必须以回读为准——全部可见
+// 才算生效；任一字段不同（host / pattern / 操作）都算没落地。
+func TestACLTemplateAppliedRequiresReadBack(t *testing.T) {
+	binding := func(name, operation, host string) ACLBinding {
+		return ACLBinding{Principal: "User:app", ResourceType: "TOPIC", PatternType: "LITERAL", ResourceName: name, Operation: operation, Permission: "ALLOW", Host: host}
+	}
+	wanted := []ACLBinding{binding("orders", "READ", "*"), binding("orders", "DESCRIBE", "*"), binding("orders-", "READ", "*")}
+	same := []ACLBinding{wanted[2], wanted[0], wanted[1], binding("other", "WRITE", "*")}
+	if missing := missingACLBindings(wanted, same); missing != nil {
+		t.Fatalf("everything visible, missing = %v", missing)
+	}
+	// 部分可见：只报缺的那条，保持请求顺序
+	partial := []ACLBinding{wanted[1], binding("orders", "READ", "10.0.0.1")}
+	missing := missingACLBindings(wanted, partial)
+	if len(missing) != 2 || !reflect.DeepEqual(missing, []ACLBinding{wanted[0], wanted[2]}) {
+		t.Fatalf("partial missing = %+v", missing)
+	}
+	// 同名不同 pattern 不算命中
+	if got := missingACLBindings(wanted[:1], []ACLBinding{{Principal: "User:app", ResourceType: "TOPIC", PatternType: "PREFIXED", ResourceName: "orders", Operation: "READ", Permission: "ALLOW", Host: "*"}}); len(got) != 1 {
+		t.Fatalf("prefixed twin must not satisfy a literal binding: %+v", got)
+	}
+	if got := missingACLBindings(wanted, nil); !reflect.DeepEqual(got, wanted) {
+		t.Fatalf("empty cluster missing = %+v", got)
+	}
+	// 未确认说明逐条带 CSV 行，与创建失败的 errors[] 同款
+	unconfirmed := aclUnconfirmedErrors(missing, "not confirmed: SECURITY_DISABLED: Security features are disabled.")
+	if !reflect.DeepEqual(unconfirmed, []string{
+		"User:app,TOPIC,LITERAL,orders,READ,ALLOW,*: not confirmed: SECURITY_DISABLED: Security features are disabled.",
+		"User:app,TOPIC,LITERAL,orders-,READ,ALLOW,*: not confirmed: SECURITY_DISABLED: Security features are disabled.",
+	}) {
+		t.Fatalf("unconfirmed = %v", unconfirmed)
+	}
+	// SECURITY_DISABLED 终态不重试；其余 broker 错误交给预算内轮询
+	if !aclVerifyTerminal(kerr.SecurityDisabled) || !aclVerifyTerminal(fmt.Errorf("describe: %w", kerr.SecurityDisabled)) {
+		t.Fatal("SECURITY_DISABLED must stop the read-back loop")
+	}
+	if aclVerifyTerminal(kerr.ClusterAuthorizationFailed) || aclVerifyTerminal(errors.New("i/o timeout")) || aclVerifyTerminal(nil) {
+		t.Fatal("transient or unrelated errors must be retried within the budget")
+	}
+}
+
+// 回读轮询：可见即过；SECURITY_DISABLED 立即判未确认；瞬态读错误继续轮询；
+// 预算内始终不见则逐条报「未落地」；ctx 取消如实回报。
+func TestPollACLBindings(t *testing.T) {
+	read := func(name string) ACLBinding {
+		return ACLBinding{Principal: "User:app", ResourceType: "TOPIC", PatternType: "LITERAL", ResourceName: name, Operation: "READ", Permission: "ALLOW", Host: "*"}
+	}
+	wanted := []ACLBinding{read("orders"), read("payments")}
+	ctx := context.Background()
+	calls := 0
+	if got := pollACLBindings(ctx, wanted, time.Second, time.Millisecond, func(context.Context) ([]ACLBinding, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("i/o timeout") // 瞬态读错误：继续轮询
+		}
+		if calls == 2 {
+			return wanted[:1], nil // 传播中：只见到一部分
+		}
+		return wanted, nil
+	}); got != nil || calls != 3 {
+		t.Fatalf("read back must retry until every binding is visible: %v after %d calls", got, calls)
+	}
+	calls = 0
+	got := pollACLBindings(ctx, wanted, time.Second, time.Millisecond, func(context.Context) ([]ACLBinding, error) {
+		calls++
+		return nil, kerr.SecurityDisabled
+	})
+	if calls != 1 || !reflect.DeepEqual(got, []string{
+		"User:app,TOPIC,LITERAL,orders,READ,ALLOW,*: not confirmed: SECURITY_DISABLED: Security features are disabled.",
+		"User:app,TOPIC,LITERAL,payments,READ,ALLOW,*: not confirmed: SECURITY_DISABLED: Security features are disabled.",
+	}) {
+		t.Fatalf("SECURITY_DISABLED must end the loop at once: %v after %d calls", got, calls)
+	}
+	started := time.Now()
+	got = pollACLBindings(ctx, wanted, 30*time.Millisecond, 5*time.Millisecond, func(context.Context) ([]ACLBinding, error) {
+		return nil, nil // 接受了创建但回读为空
+	})
+	elapsed := time.Since(started)
+	// 至少轮询到预算末期（允许早退一个 poll 间隔），且不会空转过久
+	if len(got) != 2 || !strings.Contains(got[0], "orders,READ,ALLOW,*: created but not present when read back") ||
+		elapsed < 30*time.Millisecond-5*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("bindings that never show up must be reported after the budget: %v (elapsed %v)", got, elapsed)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got := pollACLBindings(cancelled, wanted, time.Second, time.Millisecond, func(context.Context) ([]ACLBinding, error) {
+		return nil, nil
+	}); len(got) != 2 || !strings.HasSuffix(got[1], "not confirmed: context canceled") {
+		t.Fatalf("a cancelled context must report the bindings as unconfirmed: %v", got)
+	}
+}
+
 func TestQuotaOpsAndEntity(t *testing.T) {
 	current := kadm.DescribedClientQuotas{{Values: kadm.ClientQuotaValues{{Key: "producer_byte_rate", Value: 1}, {Key: "request_percentage", Value: 5}}}}
 	ops := quotaOps(current, map[string]float64{"producer_byte_rate": 2048, "consumer_byte_rate": 4096})
@@ -387,5 +482,52 @@ func TestSyncACLsCSVRejectsBlankContent(t *testing.T) {
 		if !errors.As(err, &invalid) {
 			t.Fatalf("content %q: want InvalidParamsError, got %v", content, err)
 		}
+	}
+}
+
+// 0.1.61 补测回归（recreate 后约 5s 内 describe / offsets 间歇
+// UNKNOWN_TOPIC_OR_PARTITION）：topics/recreate 返回前按「全部分区有 leader 且能
+// 答 end offset」确认新 topic 可用。
+func TestTopicReadyProblem(t *testing.T) {
+	name := kmsg.StringPtr("orders")
+	led := func(leader int32) kmsg.MetadataResponseTopicPartition {
+		return kmsg.MetadataResponseTopicPartition{Partition: 0, Leader: leader}
+	}
+	ready := kmsg.MetadataResponseTopic{Topic: name, Partitions: []kmsg.MetadataResponseTopicPartition{
+		{Partition: 0, Leader: 1}, {Partition: 1, Leader: 2},
+	}}
+	offsets := kadm.ListedOffsets{"orders": {
+		0: {Topic: "orders", Partition: 0, Offset: 0},
+		1: {Topic: "orders", Partition: 1, Offset: 0},
+	}}
+	cases := []struct {
+		name    string
+		topics  []kmsg.MetadataResponseTopic
+		offsets kadm.ListedOffsets
+		want    string // "" = ready; 否则为错误前缀
+	}{
+		{"ready", []kmsg.MetadataResponseTopic{ready}, offsets, ""},
+		{"topic missing", []kmsg.MetadataResponseTopic{{Topic: kmsg.StringPtr("other")}}, offsets, "UNKNOWN_TOPIC_OR_PARTITION"},
+		{"nil topic name", []kmsg.MetadataResponseTopic{{Topic: nil}}, offsets, "UNKNOWN_TOPIC_OR_PARTITION"},
+		{"topic error", []kmsg.MetadataResponseTopic{{Topic: name, ErrorCode: kerr.UnknownTopicOrPartition.Code}}, nil, "UNKNOWN_TOPIC_OR_PARTITION"},
+		{"fewer partitions", []kmsg.MetadataResponseTopic{{Topic: name, Partitions: ready.Partitions[:1]}}, offsets, "metadata lists 1 of 2 partitions"},
+		{"leaderless", []kmsg.MetadataResponseTopic{{Topic: name, Partitions: []kmsg.MetadataResponseTopicPartition{ready.Partitions[0], led(-1)}}}, offsets, "LEADER_NOT_AVAILABLE"},
+		{"partition error", []kmsg.MetadataResponseTopic{{Topic: name, Partitions: []kmsg.MetadataResponseTopicPartition{ready.Partitions[0], {Partition: 1, Leader: 2, ErrorCode: kerr.LeaderNotAvailable.Code}}}}, offsets, "LEADER_NOT_AVAILABLE"},
+		{"offsets missing", []kmsg.MetadataResponseTopic{ready}, kadm.ListedOffsets{"orders": {1: offsets["orders"][1]}}, "offsets listed for 1 of 2 partitions"},
+		{"offset error", []kmsg.MetadataResponseTopic{ready}, kadm.ListedOffsets{"orders": {0: offsets["orders"][0], 1: {Topic: "orders", Partition: 1, Err: kerr.UnknownTopicOrPartition}}}, "UNKNOWN_TOPIC_OR_PARTITION"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := topicReadyProblem(&kmsg.MetadataResponse{Topics: c.topics}, "orders", 2, c.offsets)
+			if c.want == "" {
+				if got != nil {
+					t.Fatalf("want ready, got %v", got)
+				}
+				return
+			}
+			if got == nil || !strings.HasPrefix(got.Error(), c.want) {
+				t.Fatalf("want %q, got %v", c.want, got)
+			}
+		})
 	}
 }

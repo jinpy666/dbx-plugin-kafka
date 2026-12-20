@@ -78,7 +78,7 @@ func TestConsumePoolAcquireMissAndHit(t *testing.T) {
 		t.Fatal("empty pool must miss")
 	}
 
-	entry := s.consumePoolPut("c1", sig, nil)
+	entry := s.consumePoolPut("c1", sig, "t1", nil)
 	if entry == nil || !entry.inUse {
 		t.Fatal("put must return in-use entry")
 	}
@@ -105,7 +105,7 @@ func TestConsumePoolAcquireMissAndHit(t *testing.T) {
 func TestConsumePoolResetFailedNotReused(t *testing.T) {
 	s := newPoolService()
 	sig := consumeClientSignature("t1", "latest", nil, "")
-	entry := s.consumePoolPut("c1", sig, nil)
+	entry := s.consumePoolPut("c1", sig, "t1", nil)
 	s.consumePoolRelease(entry, nil, false)
 
 	if _, reusable := s.consumePoolAcquire("c1", sig, false); reusable {
@@ -117,7 +117,7 @@ func TestConsumePoolEvictsOldestOnLimit(t *testing.T) {
 	s := newPoolService()
 	for i := 0; i < consumePoolMaxEntries; i++ {
 		sig := consumeClientSignature("t", "earliest", []int32{int32(i)}, "")
-		entry := s.consumePoolPut("c", sig, nil)
+		entry := s.consumePoolPut("c", sig, "t1", nil)
 		if i == 0 {
 			s.consumePoolRelease(entry, nil, true) // 最旧且空闲
 		}
@@ -128,7 +128,7 @@ func TestConsumePoolEvictsOldestOnLimit(t *testing.T) {
 	}
 	// 第 9 个 put：放入后超限，最旧空闲条目（partition 0）被驱逐。
 	extra := consumeClientSignature("t", "earliest", []int32{int32(consumePoolMaxEntries)}, "")
-	s.consumePoolPut("c", extra, nil)
+	s.consumePoolPut("c", extra, "t1", nil)
 	if _, stillThere := s.consumePool[consumePoolKey("c", consumeClientSignature("t", "earliest", []int32{0}, ""))]; stillThere {
 		t.Fatal("oldest idle entry should have been evicted")
 	}
@@ -142,7 +142,7 @@ func TestConsumePoolKeepsBusyEntriesOverLimit(t *testing.T) {
 	var busy []*consumePoolEntry
 	for i := 0; i < consumePoolMaxEntries+2; i++ {
 		sig := consumeClientSignature("t", "earliest", []int32{int32(i)}, "")
-		busy = append(busy, s.consumePoolPut("c", sig, nil)) // 全部占用中
+		busy = append(busy, s.consumePoolPut("c", sig, "t1", nil)) // 全部占用中
 	}
 	if len(s.consumePool) != consumePoolMaxEntries+2 {
 		t.Fatalf("busy entries must not be evicted, pool=%d", len(s.consumePool))
@@ -161,13 +161,13 @@ func TestConsumePoolIdleEvictionOnRelease(t *testing.T) {
 	s := newPoolService()
 	sigA := consumeClientSignature("t", "earliest", []int32{0}, "")
 	sigB := consumeClientSignature("t", "earliest", []int32{1}, "")
-	a := s.consumePoolPut("c", sigA, nil)
+	a := s.consumePoolPut("c", sigA, "t1", nil)
 	s.consumePoolRelease(a, nil, true)
 	s.consumePoolMu.Lock()
 	a.lastUsedAt = time.Now().UnixMilli() - consumePoolIdleTTL.Milliseconds() - 1000
 	s.consumePoolMu.Unlock()
 
-	b := s.consumePoolPut("c", sigB, nil)
+	b := s.consumePoolPut("c", sigB, "t1", nil)
 	s.consumePoolRelease(b, nil, true)
 
 	if _, still := s.consumePool[consumePoolKey("c", sigA)]; still {
@@ -178,9 +178,9 @@ func TestConsumePoolIdleEvictionOnRelease(t *testing.T) {
 func TestConsumePoolCloseForConnection(t *testing.T) {
 	s := newPoolService()
 	sig := consumeClientSignature("t", "earliest", nil, "")
-	entry := s.consumePoolPut("c1", sig, nil)
+	entry := s.consumePoolPut("c1", sig, "t1", nil)
 	s.consumePoolRelease(entry, nil, true)
-	s.consumePoolPut("c2", sig, nil)
+	s.consumePoolPut("c2", sig, "t1", nil)
 
 	s.consumePoolCloseFor("c1")
 
@@ -197,10 +197,10 @@ func TestConsumePoolCloseForConnection(t *testing.T) {
 func TestConsumePoolPutSkipsInUseReplacement(t *testing.T) {
 	s := newPoolService()
 	sig := consumeClientSignature("t", "earliest", nil, "")
-	holder := s.consumePoolPut("c", sig, nil)
+	holder := s.consumePoolPut("c", sig, "t1", nil)
 
 	// inUse 期间：put 返回 nil，池内仍是原条目且未被关闭。
-	if pooled := s.consumePoolPut("c", sig, nil); pooled != nil {
+	if pooled := s.consumePoolPut("c", sig, "t1", nil); pooled != nil {
 		t.Fatal("put must not replace an in-use entry")
 	}
 	s.consumePoolMu.Lock()
@@ -213,7 +213,7 @@ func TestConsumePoolPutSkipsInUseReplacement(t *testing.T) {
 
 	// release 后：put 正常替换并关闭旧条目。
 	s.consumePoolRelease(holder, nil, true)
-	if pooled := s.consumePoolPut("c", sig, nil); pooled == nil || pooled == holder {
+	if pooled := s.consumePoolPut("c", sig, "t1", nil); pooled == nil || pooled == holder {
 		t.Fatal("put must replace a released entry with a fresh one")
 	}
 	s.consumePoolMu.Lock()
@@ -229,7 +229,7 @@ func TestConsumePoolPutSkipsInUseReplacement(t *testing.T) {
 func TestConsumePoolPutConcurrentInUseGuard(t *testing.T) {
 	s := newPoolService()
 	sig := consumeClientSignature("t", "earliest", nil, "")
-	holder := s.consumePoolPut("c", sig, nil)
+	holder := s.consumePoolPut("c", sig, "t1", nil)
 
 	done := make(chan struct{})
 	go func() {
@@ -239,7 +239,7 @@ func TestConsumePoolPutConcurrentInUseGuard(t *testing.T) {
 				t.Error("in-use entry must not be re-acquired concurrently")
 				return
 			}
-			if pooled := s.consumePoolPut("c", sig, nil); pooled != nil {
+			if pooled := s.consumePoolPut("c", sig, "t1", nil); pooled != nil {
 				t.Error("concurrent put must not replace an in-use entry")
 				return
 			}
@@ -280,7 +280,7 @@ func TestConnectInvalidatesConsumePool(t *testing.T) {
 		t.Fatalf("connect error = %v", err)
 	}
 	sig := consumeClientSignature("t1", "earliest", nil, "")
-	entry := s.consumePoolPut("rc", sig, nil)
+	entry := s.consumePoolPut("rc", sig, "t1", nil)
 	s.consumePoolRelease(entry, nil, true)
 
 	// 重连同 id（换 bootstrap）。
@@ -289,5 +289,65 @@ func TestConnectInvalidatesConsumePool(t *testing.T) {
 	}
 	if _, still := s.consumePool[consumePoolKey("rc", sig)]; still {
 		t.Fatal("reconnect must invalidate consume pool entries for the connection")
+	}
+}
+
+// 0.1.61 补测回归（topics/recreate 后同连接消费恒空）：topic 被删/重建换了 topic
+// ID，绑定它的池 client 在 franz-go 里绝不重新采纳新 ID。删除成功后必须让这些
+// 条目失效——空闲的立即关闭，占用中的在释放后不再复用；别的 topic、别的连接不受
+// 影响。admin client 的缓存清理（forgetTopics 的前半）需要真实 kgo client，这里
+// 用不拨号的 client 走通同一路径。
+func TestConsumePoolForgetTopics(t *testing.T) {
+	s := newPoolService()
+	earliest := consumeClientSignature("t1", "earliest", nil, "")
+	latest := consumeClientSignature("t1", "latest", nil, "")
+	otherTopicSig := consumeClientSignature("t2", "earliest", nil, "")
+
+	idle := s.consumePoolPut("c1", earliest, "t1", nil)
+	s.consumePoolRelease(idle, nil, true)
+	busy := s.consumePoolPut("c1", latest, "t1", nil) // 另一形状，正被占用（扫描中）
+	otherTopic := s.consumePoolPut("c1", otherTopicSig, "t2", nil)
+	s.consumePoolRelease(otherTopic, nil, true)
+	otherConn := s.consumePoolPut("c2", earliest, "t1", nil)
+	s.consumePoolRelease(otherConn, nil, true)
+
+	client, err := kgo.NewClient(kgo.SeedBrokers("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	s.forgetTopics("c1", client, "t1")
+
+	if _, still := s.consumePool[consumePoolKey("c1", earliest)]; still {
+		t.Fatal("idle entry bound to the deleted topic must be closed")
+	}
+	if _, still := s.consumePool[consumePoolKey("c1", latest)]; !still {
+		t.Fatal("in-use entry must stay with its holder until released")
+	}
+	s.consumePoolRelease(busy, nil, true) // 持有者按「健康」释放也不能让它复活
+	if _, reusable := s.consumePoolAcquire("c1", latest, false); reusable {
+		t.Fatal("entry bound to a deleted topic must never be reused")
+	}
+	if _, still := s.consumePool[consumePoolKey("c1", otherTopicSig)]; !still {
+		t.Fatal("entries of other topics must be kept")
+	}
+	if _, still := s.consumePool[consumePoolKey("c2", earliest)]; !still {
+		t.Fatal("entries of other connections must be kept")
+	}
+
+	// 同名 topic 重建后：新 client 入池替换失效条目，照常复用。
+	fresh := s.consumePoolPut("c1", latest, "t1", nil)
+	if fresh == nil || fresh == busy {
+		t.Fatal("a rebuilt topic must get a fresh pooled entry")
+	}
+	s.consumePoolRelease(fresh, nil, true)
+	if _, reusable := s.consumePoolAcquire("c1", latest, false); !reusable {
+		t.Fatal("fresh entry must be reusable")
+	}
+	s.consumePoolRelease(fresh, nil, true)
+
+	s.consumePoolForgetTopics("c1", nil) // 空列表 no-op
+	if len(s.consumePool) != 3 {
+		t.Fatalf("pool = %d entries, want 3 (c1/t1-latest, c1/t2, c2/t1)", len(s.consumePool))
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,6 +49,9 @@ type consumePoolEntry struct {
 	client *kgo.Client
 	connID string
 	sig    string
+	// topic 该 client 绑定的 topic（签名是摘要，反解不出名字；topic 被删/重建
+	// 时据此失效条目，见 consumePoolForgetTopics）。发布后不变。
+	topic string
 
 	// inUse 占用标记（池锁内改；其余字段仅 inUse 持有者访问）。
 	inUse bool
@@ -132,7 +136,7 @@ func (s *Service) consumePoolAcquire(connID, signature string, atStart bool) (*c
 // 返回 nil——所有权留给调用方按临时 client 用完即关（KAFKA-M1：此前不看
 // inUse 直接关旧条目，并发同形状消费会关掉正在 poll 的 client；对齐
 // evictConsumePoolLocked 跳过 inUse 的语义）。池超限时先驱逐最旧空闲条目。
-func (s *Service) consumePoolPut(connID, signature string, client *kgo.Client) *consumePoolEntry {
+func (s *Service) consumePoolPut(connID, signature, topic string, client *kgo.Client) *consumePoolEntry {
 	s.consumePoolMu.Lock()
 	defer s.consumePoolMu.Unlock()
 
@@ -147,6 +151,7 @@ func (s *Service) consumePoolPut(connID, signature string, client *kgo.Client) *
 		client:     client,
 		connID:     connID,
 		sig:        signature,
+		topic:      topic,
 		seenParts:  map[int32]struct{}{},
 		inUse:      true,
 		lastUsedAt: time.Now().UnixMilli(),
@@ -154,6 +159,29 @@ func (s *Service) consumePoolPut(connID, signature string, client *kgo.Client) *
 	s.consumePool[key] = entry
 	s.evictConsumePoolLocked(key)
 	return entry
+}
+
+// consumePoolForgetTopics 让某连接上绑定这些 topic 的池条目全部失效（topics/delete
+// 与 topics/recreate 删除成功后调用）。franz-go 的消费 client 把 topic ID 写死在
+// cursor 上、删除重建后绝不重新采纳：复用旧 client 只会得到 UNKNOWN_TOPIC_ID（5 次
+// 内部重试期间扫描窗口静默返回空，条目仍被视为健康而一直复用）。空闲条目立即
+// 关闭；占用中的条目标记 resetFailed，释放后不再被复用、下次同形状 put 时被替换。
+func (s *Service) consumePoolForgetTopics(connID string, topics []string) {
+	if len(topics) == 0 {
+		return
+	}
+	s.consumePoolMu.Lock()
+	defer s.consumePoolMu.Unlock()
+	for key, entry := range s.consumePool {
+		if entry.connID != connID || !slices.Contains(topics, entry.topic) {
+			continue
+		}
+		if entry.inUse {
+			entry.resetFailed = true
+			continue
+		}
+		s.closeConsumePoolEntry(entry, key)
+	}
 }
 
 // closeConsumePoolEntry 关闭条目 client 并从池摘除（须持池锁）。

@@ -16,6 +16,8 @@ export function ksqlKeyword(ksql: string): { keyword: string; target: string } {
     rest = rest.slice(1);
     if (rest[0]?.toUpperCase() === "IF" && rest[1]?.toUpperCase() === "EXISTS") rest = rest.slice(2);
   }
+  // `TERMINATE QUERY <id>`: QUERY is only a modifier; the object to confirm is the id (backend classifier parity).
+  if (keyword === "TERMINATE" && rest.length > 1 && rest[0]?.toUpperCase() === "QUERY") rest = rest.slice(1);
   return { keyword, target: keyword === "DROP" || keyword === "TERMINATE" ? (rest[0] ?? "").replace(/`/g, "") : "" };
 }
 

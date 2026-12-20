@@ -189,9 +189,12 @@ Host API 1.0 的 `plugin_connection_params` 只发送 `runtime.host:port`，且
 **`kafka/topics/delete`**（critical 门禁）
 
 - 请求：`topics:string[]`、`confirmTopic:string`（必填，与被删 topic 同名的
-  确认字段，防误删；任一条不匹配 → `-32602`）。
+  确认字段，防误删；任一条不匹配 → `-32602`，审计记 `denied`）。
 - 返回：`results[]{topic, ok, error?}`。
 - 错误：read_only 或 `allow_delete=false` → `-32000`（blocked）；审计。
+- 语义备注（**0.1.61-beta.2**）：删除成功后，该连接上绑定被删 topic 的
+  消费 client 与元数据缓存一并作废——同名 topic 之后重建（插件内或外部）
+  再生产，`messages/consume` 读到的是新 topic 的消息。
 
 **`kafka/topics/records/clear`**（critical 门禁，Phase 3）
 
@@ -256,15 +259,22 @@ allow_delete + confirmTopic）
 - 请求：`topic:string`、`confirmTopic:string`（须与 topic 同名）。
 - 语义：清空 topic 的另一种方式——读出原分区数 / 副本因子 / 动态配置后
   删除，再按原规格重建。broker 删除是异步的，重建按 1s 间隔重试至多 30s
-  （期间报 TOPIC_ALREADY_EXISTS）；整个请求最长约 50s（20s admin 预算 +
-  30s 等待），调用方需相应放宽 invoke 超时。**已删除但重建失败**时返回
-  `-32000`，消息以 `topic "X" was deleted but could not be recreated:`（或
-  `… but recreation timed out`）开头——数据已丢，调用方必须据此告警。
+  （期间报 TOPIC_ALREADY_EXISTS）；整个请求最长约 60s（20s admin 预算 +
+  30s 等待 + 10s 就绪确认），调用方需相应放宽 invoke 超时。**已删除但重建
+  失败**时返回 `-32000`，消息以 `topic "X" was deleted but could not be
+  recreated:`（或 `… but recreation timed out`）开头——数据已丢，调用方必须
+  据此告警。**0.1.61-beta.2 起**：`CreateTopics` 成功后继续确认新 topic
+  已完全可用（每 100 ms 一轮、至多 10 s：元数据列出全部分区且各有 leader、
+  每个分区都能答出 end offset）才返回，并刷新该连接的元数据缓存、作废
+  绑定旧 topic 的消费 client——返回后同一连接上的 `topics/describe`、
+  `topics/offsets/list`、`messages/consume`（含重建后生产的消息）立即可用，
+  不再有约 5 s 的过渡期。确认超时返回 `-32000`，消息以 `topic "X" was
+  recreated but is not fully available yet:` 开头（topic 已重建，数据已丢）。
 - 返回：`{topic, partitions:int, replicationFactor:int,
   config:map<string,string>}`（重建后的规格）。
 - 错误：read_only 或 `allow_delete=false` → `-32000`（blocked）；
   `topic` 缺失 → `-32602`；`confirmTopic` 缺失 / 不匹配 → `-32602`
-  （审计记 blocked）。
+  （审计记 `denied`）。
 - 审计：action `kafka/topics-recreate`，target `<topic>`，成功 detail
   `partitions=N rf=N`。
 
@@ -447,14 +457,19 @@ allow_delete + confirmGroup）
   | `streams` | `applicationId:string`（**必填**，缺失 → `-32602`）；`inputTopics?:string[]`；`outputTopics?:string[]` | 输入 topic `READ`、输出 topic `WRITE`，以及 `applicationId` 前缀的 GROUP 与 TOPIC `ALL`（PREFIXED） |
 
 - 返回：`{acls:ACLBinding[], applied:bool, errors:string[]}`——`acls` 为
-  模板展开的全部条目（形状同 acls/list，`permission` 恒 `ALLOW`）；
-  `applied` = 是否已提交；逐条创建失败不整体失败，`errors[]` 每项为
-  `<CSV 行>: <错误>`。
+  模板展开的全部条目（形状同 acls/list，`permission` 恒 `ALLOW`）。
+  **`applied`（0.1.61-beta.2 起以回读为准）**：`true` 当且仅当每条绑定都
+  创建成功、且随后 `DescribeACLs` 回读确认全部已存在（至多轮询 5 s）；
+  否则 `false`，`errors[]` 每项为 `<CSV 行>: <原因>`（创建被拒、`not
+  confirmed: <回读错误>`、或 `created but not present when read back`）。
+  dryRun 恒 `applied:false`。RPC 本身仍是成功响应，逐条失败不整体失败；
+  未启 authorizer 的集群上此前恒返回 `applied:true`，现在如实为 `false`。
 - 错误：`principal` 缺失 / 格式不对、`kind` 非法、streams 缺
   `applicationId`、模板展开为空 → `-32602`（dryRun 之前即校验）；实写时
   read_only → `-32000`（blocked）。
 - 审计：action `kafka/acls-template-create`，target `<kind>/<principal>`，
-  detail `acls=N failed=M`（dryRun 不审计）。
+  detail `acls=N failed=M`（dryRun 不审计）；`M>0`（含回读未确认）记
+  `error`，全部生效才记 `ok`。
 
 **`kafka/acls/csv/export`**（0.1.61 新增；只读）
 
@@ -949,7 +964,12 @@ DROP / TERMINATE 另需 allow_delete + confirmTarget）
   | 其他写语句 | `CREATE`、`INSERT`、`ALTER`、`PAUSE`、`RESUME`、`SET`、`DEFINE` 等 | `POST /ksql` | read_only |
 
   `confirmTarget` 取对象名原文（反引号已去除）：`DROP STREAM orders` →
-  `orders`；`TERMINATE ALL` → `ALL`。不匹配 → `-32602`。
+  `orders`；`DROP TABLE IF EXISTS totals DELETE TOPIC` → `totals`；
+  `TERMINATE ALL` → `ALL`；`TERMINATE <id>` / `TERMINATE QUERY <id>` →
+  `<id>`（`QUERY` 只是可选修饰词，**0.1.61-beta.2 起**不再被当成确认对象：
+  此前 `TERMINATE QUERY <id>` 的确认对象恒为字面量 `QUERY`）。不匹配 →
+  `-32602`，审计记 `denied`（与 `confirmTopic` 同口径；beta.1 误记
+  `error`），语句不会发往 ksqlDB。语句原文始终原样转发，不做改写。
 - 返回：`{kind:"query"|"statement", statement:string,
   tables:KsqlTable[], truncated:bool, durationMs:long}`——`statement` 是
   **大写的首关键字**（如 `"SELECT"`），不是语句原文；
@@ -1077,7 +1097,8 @@ Connect 集群在连接表单配置（`connect_clusters` / `connect_credentials`
 `connectors/create|delete`、`connectors/action`、`tasks/restart`、
 `offsets/reset`）统一过 read_only；`connectors/delete` 与 `offsets/reset`
 另需 `allow_delete` 且 `confirmConnector` 与 `connector` **完全一致**
-（否则 `-32602`）。审计 action = 方法名（如
+（否则 `-32602`，审计记 `denied`——0.1.61-beta.2 起与 `confirmTopic` /
+`confirmTarget` 同口径，beta.1 误记 `error`）。审计 action = 方法名（如
 `kafka/connect/offsets/reset`，`connectors/action` 追加 `/<action>`），
 target `<cluster>/<connector>`，不含配置与错误文本。
 
@@ -1295,8 +1316,12 @@ handlers)`；回报走 §3.10 的 `kafka/ui/state/report`。工具面全表与�
 | `allow_delete=false` | topics/delete、**topics/records/clear**、groups/delete、acls/delete、**schema/delete、schema/delete/version** 额外拒绝；0.1.59 / 0.1.61 追加：**topics/recreate、groups/offsets/delete、acls/csv/sync（计划含删除项时）、ksql DROP / TERMINATE、connect connectors/delete 与 offsets/reset**；read_only 下本项无效（两者与门） |
 | `confirmTopic` | topics/delete 与 topics/records/clear 必须携带与 topic 同名的确认字段，否则 `-32602`；**0.1.61：topics/recreate 同款** |
 | `confirmGroup` | groups/delete 必须携带与 group 同名的确认字段（2026-09-26 补齐）；**0.1.61：groups/offsets/delete 同款**；否则 `-32602` |
-| `confirmTarget` | **0.1.61**：ksql/execute 的 DROP / TERMINATE 必须与语句中的对象名完全一致，否则 `-32602` |
+| `confirmTarget` | **0.1.61**：ksql/execute 的 DROP / TERMINATE 必须与语句中的对象名完全一致，否则 `-32602`；**0.1.61-beta.2**：`TERMINATE QUERY <id>` 的对象是 `<id>` 而非 `QUERY` |
 | `confirmConnector` | **0.1.59**：connect connectors/delete 与 offsets/reset 必须与 connector 完全一致，否则 `-32602` |
+
+名称确认（上表四项）不匹配统一是 `-32602` 参数错，审计 result 统一记
+`denied`（**0.1.61-beta.2**：此前 ksql/execute 与 Connect 记 `error`），且
+对应操作不会发出。
 
 **0.1.59 / 0.1.61 新增写操作门禁矩阵**（未列出的新方法均为只读，不过门禁、
 不审计）：

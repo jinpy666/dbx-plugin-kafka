@@ -44,7 +44,9 @@ Covers the IMPL_PLAN_DBX_KAFKA §8 table over a live KRaft container
         confirmTopic delete on the compose SASL broker (127.0.0.1:29092,
         SASL_PLAINTEXT + PLAIN). Runs only when KAFKA_TEST_SASL_PASSWORD is
         set (scripts/smoke_container.py exports throwaway credentials;
-        direct smoke_test.py runs without the env SKIP).
+        direct smoke_test.py runs without the env SKIP). The compose SASL
+        broker runs without an ACL authorizer, so it also pins that
+        acls/template/create reports applied=false there.
     S17 TLS/mTLS end-to-end (connection-form matrix, mTLS-required broker):
         CA + client cert/key -> topics/list roundtrip; wrong CA and missing
         client cert -> connection/test business errors; tls_insecure_skip_
@@ -82,14 +84,18 @@ metrics, ACL helpers) that shipped without a single smoke case:
         effects; allow_delete=false blocks recreate and offsets/delete.
     S26 writable happy path: topics/clone (spec + dynamic config copied,
         overrides, validation), topics/replication/update validation,
-        topics/recreate (confirmTopic gate, data wiped, config kept).
+        topics/recreate (confirmTopic gate; the topic is consumed on the same
+        connection before recreate, then describe / offsets must answer at
+        once and newly produced records must be readable afterwards — data
+        wiped, config kept).
     S27 writable happy path: brokers/config/alter set/delete (broker scope +
         cluster default), quotas/upsert full-set semantics then removal,
         brokers/logdirs/move (same-dir no-op + LOG_DIR_NOT_FOUND).
     S28 ksql (in-process loopback mock of the ksqlDB REST API): servers/list,
         info, streams/tables list, execute (statement / query / PRINT / stall
         cut at timeout), URL validation, redirects never followed, write gate
-        and DROP/TERMINATE allow_delete + confirmTarget.
+        and DROP/TERMINATE allow_delete + confirmTarget (a mismatch is -32602
+        audited denied; TERMINATE QUERY <id> is confirmed by the id).
     S29 metrics (in-process loopback mock of a Prometheus exporter, Prometheus
         and a Pushgateway): settings/cluster/broker/export/push/graphs, URL
         validation, redirects never followed, degraded endpoints.
@@ -401,6 +407,16 @@ def expect_business_error(fn, markers: tuple[str, ...] = ()) -> SidecarError:
 def is_no_authorizer(cause: BaseException) -> bool:
     lowered = str(cause).lower()
     return any(marker in lowered for marker in NO_AUTHORIZER_MARKERS)
+
+
+# acls/template/create 在没有 authorizer 的集群上的如实回报：创建即被拒，或
+# 被接受但回读不到（not confirmed / not present when read back）。
+NO_AUTHORIZER_APPLIED_MARKERS = NO_AUTHORIZER_MARKERS + ("not present when read back", "not confirmed")
+
+
+def is_no_authorizer_text(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in NO_AUTHORIZER_APPLIED_MARKERS)
 
 
 def audits_since(client: SidecarClient, mark: int, action: str) -> list[dict]:
@@ -1364,6 +1380,19 @@ def run_s16(client: SidecarClient) -> None:
             raise AssertionError(f"SASL roundtrip value mismatch: {message.get('valueText')!r}")
         if produced.get("partition") != message.get("partition") or produced.get("offset") != message.get("offset"):
             raise AssertionError("SASL produce/consume partition/offset mismatch")
+        # 0.1.61 补测回归：这个 broker 没有 ACL authorizer，CreateACLs 报
+        # SECURITY_DISABLED，acls/template/create 必须如实返回 applied=false
+        # （此前恒为 true）并审计 error；applied 为 true 当且仅当没有任何错误。
+        mark = len(client.events)
+        templated = data_of(domain(client, "kafka/acls/template/create",
+                                   {"kind": "consumer", "principal": f"User:smoke-sasl-{RUN}",
+                                    "topics": [topic], "groups": [f"smoke-sasl-grp-{RUN}"]}))
+        errors = templated.get("errors")
+        if not isinstance(errors, list) or templated.get("applied") is not (errors == []):
+            raise AssertionError(f"acls/template/create must report applied=true only when every ACL took effect: {templated}")
+        require_audit(client, mark, "acls-template-create", "ok" if not errors else "error")
+        if errors and not all(is_no_authorizer_text(error) for error in errors):
+            raise AssertionError(f"acls/template/create unexpected errors on the SASL broker: {errors}")
         result = data_of(domain(client, "kafka/topics/delete",
                                 {"topics": [topic], "confirmTopic": topic}))
         if not result.get("results") or result["results"][0].get("ok") is not True:
@@ -2413,6 +2442,11 @@ def run_s26(client: SidecarClient) -> None:
         before = latest_offsets(client, src)
         if set(before) != {0, 1, 2} or sum(before.values()) != 4:
             raise AssertionError(f"source topic offsets before recreate unexpected: {before}")
+        # 0.1.61 补测回归：重建前先在同一连接上消费一次，让「该 topic + 该消费
+        # 形状」进消费池。缺陷：池化 client 持有旧 topic ID，重建后消费恒为空。
+        warmed = consume(client, topic=src)
+        if warmed.get("matched") != 4:
+            raise AssertionError(f"source topic must read back its 4 records before recreate: matched={warmed.get('matched')} scanned={warmed.get('scanned')}")
         mark = len(client.events)
         expect_param_error(lambda: recreate(src, f"not-{src}"), ("confirmtopic",))
         require_audit(client, mark, "topics-recreate", "denied")
@@ -2425,26 +2459,25 @@ def run_s26(client: SidecarClient) -> None:
         if recreated != {"topic": src, "partitions": 3, "replicationFactor": 1, "config": spec}:
             raise AssertionError(f"topics/recreate result unexpected: {recreated}")
         require_audit(client, mark, "topics-recreate", "ok")
-        wait_until(lambda: empty_offsets(src, [0, 1, 2]), "recreated topic back with empty partitions",
-                   detail=lambda: str(latest_offsets(client, src, tolerate_error=True)))
+        # recreate 返回即新 topic 完全可用（0.1.61 补测缺陷：重建后 ~5s 内
+        # describe / offsets 间歇 UNKNOWN_TOPIC_OR_PARTITION）：紧跟的读取不经
+        # 等待、不容错，必须一次成功。
+        partitions = topic_partitions(client, src)
+        if len(partitions) != 3 or any(p.get("leader", -1) < 0 for p in partitions):
+            raise AssertionError(f"recreated topic must be fully available as soon as recreate returns: {partitions}")
+        if latest_offsets(client, src) != {0: 0, 1: 0, 2: 0}:
+            raise AssertionError(f"recreated topic must come back with empty partitions: {latest_offsets(client, src)}")
         wait_until(lambda: dynamic_topic_config(client, src) == spec or None,
                    "recreated topic kept its dynamic config", timeout=10)
-
-        def described():
-            try:
-                return topic_partitions(client, src)
-            except SidecarError:
-                return None  # the sidecar's metadata cache can lag the delete + create for seconds
-
-        if len(wait_until(described, "recreated topic described with its partitions")) != 3:
-            raise AssertionError("recreated topic lost partitions")
         if consume(client, topic=src).get("matched", 0):
             raise AssertionError("recreated topic still holds records")
-        # 注意：src 在重建前只生产、不消费。实测对「同一连接上消费过的 topic」执行
-        # recreate 后，该连接上的 messages/consume 会稳定返回空结果（已单独上报的
-        # 发布代码缺陷：共享 client / 消费池缓存的旧 topic ID 未失效），在这里先
-        # 消费会让「重建后数据清空」的断言失去判别力。修复后把「重建前先消费
-        # 一次、重建后再生产并消费」加回来即可作为回归用例。
+        # 重建后在同一连接上再生产并消费：必须读到、且只读到新消息
+        for index in range(2):
+            produce(client, src, key=f"fresh-{index}", value=f"fresh-{RUN}-{index}")
+        fresh = consume(client, topic=src)
+        values = sorted(m.get("valueText") for m in fresh.get("messages", []))
+        if fresh.get("matched") != 2 or values != sorted([f"fresh-{RUN}-0", f"fresh-{RUN}-1"]):
+            raise AssertionError(f"records produced after recreate must be readable on the same connection: matched={fresh.get('matched')} scanned={fresh.get('scanned')} timedOut={fresh.get('timedOut')} values={values}")
         expect_business_error(lambda: recreate(f"nope-{RUN}", f"nope-{RUN}"))
     finally:
         for topic in (src, dst, alt, wide):
@@ -2814,23 +2847,44 @@ def run_s28(client: SidecarClient) -> None:
         if any(row.get("detail") for row in audits_since(client, mark, "ksql/execute/create")):
             raise AssertionError("ksqlDB audit must not carry the statement text")
 
-        # 销毁类语句必须点名确认：不匹配是参数错，不触达服务端
+        # 销毁类语句必须点名确认：不匹配是参数错，审计一律 denied（0.1.61 补测
+        # 缺陷：此前记成 error），对象按语句里的名字，不触达服务端。TERMINATE
+        # QUERY <id> 的确认对象是 id，修饰词 QUERY 本身永远不放行。
         connect(client, make_connection("smoke-ksql", read_only=False, allow_delete=True, ksqldb_servers=servers_json))
         reached = len(mock.requests)
-        for statement in ("DROP STREAM ORDERS;", "DROP STREAM IF EXISTS `ORDERS`;", "DROP TABLE totals;", "TERMINATE ALL;"):
+        mark = len(client.events)
+        for statement in ("DROP STREAM ORDERS;", "DROP STREAM IF EXISTS `ORDERS`;", "DROP TABLE totals;",
+                          "TERMINATE ALL;", "TERMINATE QUERY CTAS_1;"):
             expect_param_error(lambda statement=statement: execute(statement), ("confirmtarget must exactly match",))
         expect_param_error(lambda: execute("DROP STREAM ORDERS;", confirmTarget="OTHER"), ("confirmtarget must exactly match",))
+        expect_param_error(lambda: execute("TERMINATE QUERY CTAS_1;", confirmTarget="QUERY"), ("confirmtarget must exactly match",))
         if len(mock.requests) != reached:
             raise AssertionError("an unconfirmed DROP still reached the server")
+        denied = [(event["params"].get("action"), event["params"].get("target"), event["params"].get("result"))
+                  for event in client.events[mark:] if event.get("method") == "kafka/audit"]
+        if denied != [
+            ("ksql/execute/drop", "mock/ORDERS", "denied"), ("ksql/execute/drop", "mock/ORDERS", "denied"),
+            ("ksql/execute/drop", "mock/totals", "denied"), ("ksql/execute/terminate", "mock/ALL", "denied"),
+            ("ksql/execute/terminate", "mock/CTAS_1", "denied"), ("ksql/execute/drop", "mock/ORDERS", "denied"),
+            ("ksql/execute/terminate", "mock/CTAS_1", "denied"),
+        ]:
+            raise AssertionError(f"unconfirmed DROP/TERMINATE must be audited as denied with the named object: {denied}")
         mark = len(client.events)
         dropped = execute("DROP STREAM IF EXISTS `ORDERS`;", confirmTarget="ORDERS")
         if dropped.get("tables") != [KSQL_SUCCESS_TABLE] or dropped.get("statement") != "DROP":
             raise AssertionError(f"confirmed DROP unexpected: {dropped}")
         if execute("TERMINATE ALL;", confirmTarget="ALL").get("tables") != [KSQL_SUCCESS_TABLE]:
             raise AssertionError("confirmed TERMINATE unexpected")
+        if execute("DROP TABLE IF EXISTS totals DELETE TOPIC;", confirmTarget="totals").get("tables") != [KSQL_SUCCESS_TABLE]:
+            raise AssertionError("confirmed DROP ... DELETE TOPIC unexpected")
+        if execute("TERMINATE QUERY CTAS_1;", confirmTarget="CTAS_1").get("tables") != [KSQL_SUCCESS_TABLE]:
+            raise AssertionError("confirmed TERMINATE QUERY unexpected")
+        sent = jsonlib.loads(mock.seen("POST", "/ksql")[-1][3]).get("ksql")
+        if sent != "TERMINATE QUERY CTAS_1;":
+            raise AssertionError(f"TERMINATE QUERY must be forwarded verbatim: {sent!r}")
         audited = {row.get("target"): row.get("result") for action in ("ksql/execute/drop", "ksql/execute/terminate")
                    for row in audits_since(client, mark, action)}
-        if audited != {"mock/ORDERS": "ok", "mock/ALL": "ok"}:
+        if audited != {"mock/ORDERS": "ok", "mock/ALL": "ok", "mock/totals": "ok", "mock/CTAS_1": "ok"}:
             raise AssertionError(f"confirmed DROP/TERMINATE audit unexpected: {audited}")
     finally:
         mock.close()

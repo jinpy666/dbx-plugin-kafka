@@ -59,7 +59,7 @@ func TestConsumePoolSignatureChurnNoCrossTalk(t *testing.T) {
 					t.Fatalf("round %d: same key must reuse the same entry", round)
 				}
 			} else {
-				entry = s.consumePoolPut(connID, sig, nil)
+				entry = s.consumePoolPut(connID, sig, "t1", nil)
 			}
 			// 占用中同 key 再 acquire 必 miss（排他）。
 			if _, busy := s.consumePoolAcquire(connID, sig, true); busy {
@@ -89,9 +89,9 @@ func TestConsumePoolSignatureChurnNoCrossTalk(t *testing.T) {
 func TestConsumePoolConnIDIsolationUnderChurn(t *testing.T) {
 	s := newPoolService()
 	sig := consumeClientSignature("t", "earliest", nil, "")
-	a := s.consumePoolPut("conn-a", sig, nil)
+	a := s.consumePoolPut("conn-a", sig, "t1", nil)
 	s.consumePoolRelease(a, nil, true)
-	b := s.consumePoolPut("conn-b", sig, nil)
+	b := s.consumePoolPut("conn-b", sig, "t1", nil)
 	s.consumePoolRelease(b, nil, true)
 
 	if a == b {
@@ -118,12 +118,12 @@ func TestConsumePoolConnIDIsolationUnderChurn(t *testing.T) {
 func TestConsumePoolResetFailedReplacement(t *testing.T) {
 	s := newPoolService()
 	sig := consumeClientSignature("t", "latest", nil, "")
-	bad := s.consumePoolPut("c", sig, nil)
+	bad := s.consumePoolPut("c", sig, "t1", nil)
 	s.consumePoolRelease(bad, nil, false) // 不健康：标记 resetFailed
 	if _, reusable := s.consumePoolAcquire("c", sig, false); reusable {
 		t.Fatal("resetFailed entry must not be reused")
 	}
-	good := s.consumePoolPut("c", sig, nil) // 同 key 替换（替换条目为占用态）
+	good := s.consumePoolPut("c", sig, "t1", nil) // 同 key 替换（替换条目为占用态）
 	s.consumePoolRelease(good, nil, true)
 	if good == bad || good.resetFailed {
 		t.Fatal("replacement entry must be fresh and healthy")
@@ -144,7 +144,7 @@ func TestConsumePoolReleaseAcquireConcurrentRace(t *testing.T) {
 	sig := consumeClientSignature("t", "earliest", nil, "")
 	// Put 返回的条目处于占用态（所有权移交池）：先按正常持有期释放为空闲，
 	// worker 才能进入 acquire/release 循环。
-	if entry := s.consumePoolPut("c", sig, nil); entry == nil {
+	if entry := s.consumePoolPut("c", sig, "t1", nil); entry == nil {
 		t.Fatal("put must register the entry")
 	} else {
 		s.consumePoolRelease(entry, nil, true)

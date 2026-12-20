@@ -383,6 +383,95 @@ func topicErr(err error, message string) error {
 // TOPIC_ALREADY_EXISTS；kafbat 默认 15×1s，这里取 30s 给 KRaft 大 topic 留余量）。
 var recreateWait = 30 * time.Second
 
+// recreateReadyWait / recreateReadyPoll 重建成功后确认「新 topic 已可用」的预算
+// 与间隔：CreateTopics 返回时 controller 只承诺已受理，broker 侧分区日志创建与
+// leader 选举仍在进行，此刻的 describe / offsets 会答 UNKNOWN_TOPIC_OR_PARTITION。
+var (
+	recreateReadyWait = 10 * time.Second
+	recreateReadyPoll = 100 * time.Millisecond
+)
+
+// forgetTopics 在 topic 被删除（或删除重建、换了 topic ID）后，清掉该连接上长驻
+// client 对它的全部记忆：
+//   - 共享 admin client：kadm 按 topic 名缓存元数据（**含错误应答**）达
+//     MetadataMinAge（默认 5s）。过渡期里任一次 describe/offsets 拿到
+//     UNKNOWN_TOPIC_OR_PARTITION 都会被随后的调用原样复用 5s；
+//   - 消费池：见 consumePoolForgetTopics。
+//
+// 一次性 produce / consume 与 topic 分析用的 per-request client 用完即关，无需处理；
+// 流式会话按既有熔断逻辑报错停止（kafka/stream/error）。
+func (s *Service) forgetTopics(connectionID string, client *kgo.Client, topics ...string) {
+	client.PurgeTopicsFromClient(topics...)
+	s.consumePoolForgetTopics(connectionID, topics)
+}
+
+// awaitTopicReady 轮询到刚建好的 topic 对后续调用立即可用，或预算耗尽（返回最后
+// 观察到的未就绪原因，调用方决定是否算失败）。每轮用**不经缓存**的全量 Metadata
+// 请求取 broker 当前的真实状态；它的应答会顺带刷新共享 client 的元数据缓存（旧
+// topic ID 的条目被新条目覆盖、全量快照时间戳被刷新），所以返回后 describe、
+// offsets/list、topics/list 立刻看到的是新 topic。
+func awaitTopicReady(ctx context.Context, client *kgo.Client, admin *kadm.Client, topic string, partitions int32, budget time.Duration) error {
+	deadline := time.Now().Add(budget)
+	for {
+		meta, err := client.Request(ctx, kmsg.NewPtrMetadataRequest())
+		var offsets kadm.ListedOffsets
+		if err == nil {
+			offsets, err = admin.ListEndOffsets(ctx, topic)
+		}
+		problem := err
+		if err == nil {
+			problem = topicReadyProblem(meta.(*kmsg.MetadataResponse), topic, partitions, offsets)
+		}
+		if problem == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return problem
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(recreateReadyPoll):
+		}
+	}
+}
+
+// topicReadyProblem 纯函数：一次 Metadata + ListEndOffsets 快照 → 新建/重建的
+// topic 是否已可用。返回首个未就绪原因（nil = 可用）。判定：元数据列出全部
+// partitions 个分区、各有 leader 且无分区错误；每个分区都能答出 end offset。
+func topicReadyProblem(meta *kmsg.MetadataResponse, topic string, partitions int32, offsets kadm.ListedOffsets) error {
+	for i := range meta.Topics {
+		detail := &meta.Topics[i]
+		if detail.Topic == nil || *detail.Topic != topic {
+			continue
+		}
+		if err := kerr.ErrorForCode(detail.ErrorCode); err != nil {
+			return err
+		}
+		if int32(len(detail.Partitions)) != partitions {
+			return errf("metadata lists %d of %d partitions", len(detail.Partitions), partitions)
+		}
+		for _, partition := range detail.Partitions {
+			if err := kerr.ErrorForCode(partition.ErrorCode); err != nil {
+				return err
+			}
+			if partition.Leader < 0 {
+				return kerr.LeaderNotAvailable
+			}
+		}
+		if int32(len(offsets[topic])) != partitions {
+			return errf("offsets listed for %d of %d partitions", len(offsets[topic]), partitions)
+		}
+		for _, offset := range offsets[topic] {
+			if offset.Err != nil {
+				return offset.Err
+			}
+		}
+		return nil
+	}
+	return kerr.UnknownTopicOrPartition
+}
+
 // RecreateTopic 实现 kafka/topics/recreate：清空 topic 的另一种方式——删除后
 // 按原分区数、副本因子、动态配置重建。critical 门禁与 topics/delete 同级。
 func (s *Service) RecreateTopic(ctx context.Context, req AdminRequest) (*TopicCloneResult, error) {
@@ -416,6 +505,9 @@ func (s *Service) RecreateTopic(ctx context.Context, req AdminRequest) (*TopicCl
 				return topicErr(resp.Err, resp.ErrMessage)
 			}
 		}
+		// 旧 topic（连同其 topic ID）已不存在：共享 client 上的陈旧记忆立即失效，
+		// 不等重建结果——重建失败时它们同样是陈旧的。
+		s.forgetTopics(req.ConnectionID, client, topic)
 		deadline := time.Now().Add(recreateWait)
 		for {
 			resp, err := admin.CreateTopic(cctx, spec.partitions, spec.rf, configPointers(spec.config), topic)
@@ -434,6 +526,11 @@ func (s *Service) RecreateTopic(ctx context.Context, req AdminRequest) (*TopicCl
 				return errf("topic %q was deleted but recreation timed out", topic)
 			case <-time.After(time.Second):
 			}
+		}
+		// CreateTopics 成功不等于分区已就绪：确认新 topic 对后续 describe / offsets
+		// 立即可用再返回，不把 broker 的过渡态泄漏给调用方。
+		if err := awaitTopicReady(cctx, client, admin, topic, spec.partitions, recreateReadyWait); err != nil {
+			return errf("topic %q was recreated but is not fully available yet: %v", topic, err)
 		}
 		result = &TopicCloneResult{Topic: topic, Partitions: spec.partitions, ReplicationFactor: spec.rf, Config: spec.config}
 		return nil

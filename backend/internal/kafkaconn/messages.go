@@ -675,7 +675,7 @@ func (s *Service) consumeMessages(ctx context.Context, params ConsumeParams) (co
 		if reuseOK {
 			// put 返回 nil = 同键旧条目占用中（并发同形状消费）：本次 client
 			// 不入池，按临时 client 语义保留真实 closeClient（defer 关闭）。
-			if pooled = s.consumePoolPut(params.ConnectionID, signature, client); pooled != nil {
+			if pooled = s.consumePoolPut(params.ConnectionID, signature, topic, client); pooled != nil {
 				observed = map[int32]struct{}{}
 				closeClient = func() {}
 			}

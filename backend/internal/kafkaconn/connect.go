@@ -542,6 +542,9 @@ func (s *Service) ConnectCall(ctx context.Context, method string, req ConnectReq
 				return nil, err
 			}
 			if req.Connector == "" || req.ConfirmConnector != req.Connector {
+				// 确认门拒绝属于策略拒绝：与 topics/delete 的 confirmTopic 不匹配
+				// 同口径（审计 denied），不算执行错误。
+				denied = true
 				return nil, &InvalidParamsError{Msg: "confirmConnector must exactly match the connector name"}
 			}
 		}

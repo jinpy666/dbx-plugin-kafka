@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -109,6 +110,34 @@ func TestConnectWriteAndDeleteGatesNeverReachWorker(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatal("blocked operation reached worker")
+	}
+}
+
+// 0.1.61 补测回归：confirmConnector 不匹配是确认门拒绝（策略拒绝），审计与
+// topics/delete 的 confirmTopic 同口径记 blocked（落盘 denied），不记执行错误；
+// 返回码保持 -32602。
+func TestConnectConfirmMismatchAuditedAsDenied(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(204) }))
+	defer server.Close()
+	s := connectService(t, server.URL, false, true)
+	var audits []AuditRecord
+	s.Audit = func(r AuditRecord) { audits = append(audits, r) }
+	for _, method := range []string{"connectors/delete", "offsets/reset"} {
+		for _, confirm := range []string{"wrong", "", "DEMO"} {
+			_, err := s.ConnectCall(context.Background(), "kafka/connect/"+method, ConnectRequest{ConnectionID: "test", Cluster: "local", Connector: "demo", ConfirmConnector: confirm})
+			var invalid *InvalidParamsError
+			if !errors.As(err, &invalid) {
+				t.Fatalf("%s confirm %q: want InvalidParamsError, got %v", method, confirm, err)
+			}
+			last := audits[len(audits)-1]
+			if last.Action != "connect/"+method || last.Result != "blocked" || last.Target != "local/demo" {
+				t.Fatalf("%s confirm %q audit = %+v", method, confirm, last)
+			}
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("an unconfirmed destructive operation reached the worker")
 	}
 }
 

@@ -210,6 +210,9 @@ func (s *Service) DeleteTopics(ctx context.Context, req TopicsDeleteRequest) ([]
 			return err
 		}
 		results = mutationResultsTopicDelete(responses)
+		// 被删 topic 的 topic ID 已作废：共享 client 上绑定它的缓存与消费 client
+		// 一并失效（同名 topic 日后重建会带新 ID，旧 client 不会重新采纳）。
+		s.forgetTopics(req.ConnectionID, client, topics...)
 		return nil
 	})
 	if err != nil {

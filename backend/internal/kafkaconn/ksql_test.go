@@ -31,8 +31,19 @@ func TestClassifyKsql(t *testing.T) {
 		{"INSERT INTO s VALUES (1);", false, true, false, ""},
 		{"DROP STREAM IF EXISTS `My_S` DELETE TOPIC;", false, true, true, "My_S"},
 		{"drop table t;", false, true, true, "t"},
+		{"DROP TABLE IF EXISTS t DELETE TOPIC;", false, true, true, "t"},
 		{"DROP CONNECTOR c1;", false, true, true, "c1"},
+		{"DROP CONNECTOR IF EXISTS c1;", false, true, true, "c1"},
+		{"DROP TYPE t;", false, true, true, "t"},
+		{"DROP STREAM;", false, true, true, ""}, // 没有对象名 → 确认门必然拒绝
 		{"TERMINATE CTAS_X_1;", false, true, true, "CTAS_X_1"},
+		{"TERMINATE ALL;", false, true, true, "ALL"},
+		// 0.1.61 补测回归：QUERY 是可选修饰词，确认对象是后面的 id，不是恒定字符串。
+		{"TERMINATE QUERY CTAS_X_1;", false, true, true, "CTAS_X_1"},
+		{"terminate query `CTAS_X_1`;", false, true, true, "CTAS_X_1"},
+		{"TERMINATE QUERY ALL;", false, true, true, "ALL"},
+		{"TERMINATE QUERY;", false, true, true, "QUERY"}, // 后面没有别的词：QUERY 就是对象
+		{"TERMINATE;", false, true, true, ""},
 	}
 	for _, c := range cases {
 		st, err := classifyKsql(c.in)
@@ -106,6 +117,8 @@ func (f *ksqlFake) handler(t *testing.T) http.Handler {
 			fmt.Fprint(w, `[{"@type":"currentStatus","statementText":"x","commandId":"stream/S/create","commandStatus":{"status":"SUCCESS","message":"Stream created","queryId":null},"commandSequenceNumber":2}]`)
 		case r.URL.Path == "/ksql" && strings.HasPrefix(statement, "DROP"):
 			fmt.Fprint(w, `[{"@type":"currentStatus","commandStatus":{"status":"SUCCESS","message":"Source S dropped"}}]`)
+		case r.URL.Path == "/ksql" && strings.HasPrefix(statement, "TERMINATE"):
+			fmt.Fprint(w, `[]`)
 		case r.URL.Path == "/ksql" && strings.HasPrefix(statement, "BAD"):
 			w.WriteHeader(400)
 			fmt.Fprint(w, `{"@type":"statement_error","error_code":40001,"message":"line 1:1: Syntax Error"}`)
@@ -254,6 +267,66 @@ func TestKsqlCallWritesAreGatedAndAudited(t *testing.T) {
 	}
 	if _, err = s2.KsqlCall(ctx, "kafka/ksql/execute", KsqlRequest{ConnectionID: "test", Server: "k1", Ksql: "DROP STREAM S;", ConfirmTarget: "S"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// 0.1.61 补测回归：`TERMINATE QUERY <id>;` 的确认对象是 <id>（传恒定字符串
+// "QUERY" 必须被拒）；确认门不匹配的审计口径与 topics/delete 一致（denied，
+// 即领域层 blocked），不记执行错误。
+func TestKsqlTerminateConfirmTargetAndDeniedAudit(t *testing.T) {
+	fake := &ksqlFake{}
+	server := httptest.NewServer(fake.handler(t))
+	defer server.Close()
+	s := newKsqlTestService(t, server.URL, map[string]any{"read_only": false, "allow_delete": true})
+	var audits []AuditRecord
+	s.Audit = func(r AuditRecord) { audits = append(audits, r) }
+	last := func() AuditRecord { return audits[len(audits)-1] }
+	ctx := context.Background()
+	execute := func(statement, confirm string) error {
+		_, err := s.KsqlCall(ctx, "kafka/ksql/execute", KsqlRequest{ConnectionID: "test", Server: "k1", Ksql: statement, ConfirmTarget: confirm})
+		return err
+	}
+	wantDenied := func(action, target string) {
+		t.Helper()
+		if last().Action != action || last().Result != "blocked" || last().Target != target {
+			t.Fatalf("audit = %+v, want %s %s blocked", last(), action, target)
+		}
+	}
+
+	for _, confirm := range []string{"QUERY", "CTAS_X", "", "ALL"} {
+		reached := len(fake.requests)
+		var invalid *InvalidParamsError
+		if err := execute("TERMINATE QUERY CTAS_X_1;", confirm); !errors.As(err, &invalid) {
+			t.Fatalf("confirmTarget %q accepted: %v", confirm, err)
+		}
+		if len(fake.requests) != reached {
+			t.Fatalf("unconfirmed TERMINATE (confirmTarget %q) reached ksqlDB", confirm)
+		}
+		wantDenied("ksql/execute/terminate", "k1/CTAS_X_1")
+	}
+	// 点名具体 id 才放行；语句原文透传，审计只记动词 + 对象。
+	if err := execute("TERMINATE QUERY CTAS_X_1;", "CTAS_X_1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.requests[len(fake.requests)-1]["ksql"]; got != "TERMINATE QUERY CTAS_X_1;" {
+		t.Fatalf("statement sent to ksqlDB = %v", got)
+	}
+	if last().Action != "ksql/execute/terminate" || last().Result != "success" || last().Target != "k1/CTAS_X_1" || last().Detail != "" {
+		t.Fatalf("audit = %+v", last())
+	}
+
+	// DROP 同口径：不匹配 → blocked；审计 target 带被点名的对象。
+	reached := len(fake.requests)
+	if err := execute("DROP STREAM ORDERS DELETE TOPIC;", "OTHER"); err == nil {
+		t.Fatal("mismatched DROP confirm accepted")
+	}
+	wantDenied("ksql/execute/drop", "k1/ORDERS")
+	if err := execute("DROP TABLE IF EXISTS `totals`;", ""); err == nil {
+		t.Fatal("missing DROP confirm accepted")
+	}
+	wantDenied("ksql/execute/drop", "k1/totals")
+	if len(fake.requests) != reached {
+		t.Fatal("an unconfirmed DROP reached ksqlDB")
 	}
 }
 

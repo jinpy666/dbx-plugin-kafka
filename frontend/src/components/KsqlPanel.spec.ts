@@ -65,6 +65,19 @@ describe("ksqlDB", () => {
     expect(noDelete.get("[data-testid=ksql-blocked]").text()).toContain("DROP and TERMINATE");
   });
 
+  it("confirms TERMINATE QUERY by the query id, never by the constant word QUERY", async () => {
+    const panel = mountPanel(true, true); await flushPromises();
+    await panel.get("[data-testid=ksql-statement]").setValue("TERMINATE QUERY CTAS_1;");
+    // The prompt names the concrete query; the modifier alone does not open the gate.
+    expect(panel.get("[data-testid=ksql-confirm]").element.closest("label")!.textContent).toContain("Type CTAS_1 to confirm TERMINATE");
+    expect(panel.get("[data-action=execute]").attributes("disabled")).toBeDefined();
+    await panel.get("[data-testid=ksql-confirm]").setValue("QUERY");
+    expect(panel.get("[data-action=execute]").attributes("disabled")).toBeDefined();
+    await panel.get("[data-testid=ksql-confirm]").setValue("CTAS_1");
+    await panel.get("[data-action=execute]").trigger("click"); await flushPromises();
+    expect(invoke.mock.calls.find(([method]) => method === "kafka/ksql/execute")![1]).toMatchObject({ ksql: "TERMINATE QUERY CTAS_1;", confirmTarget: "CTAS_1" });
+  });
+
   it("lists streams and tables and prefills a query", async () => {
     const panel = mountPanel(); await flushPromises();
     await panel.get("[data-view=tables]").trigger("click"); await flushPromises();

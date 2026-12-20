@@ -184,10 +184,11 @@ func classifyKsql(text string) (ksqlStatement, error) {
 }
 
 // ksqlDestroyTarget returns the object a DROP / TERMINATE names:
-// DROP STREAM|TABLE|TYPE|CONNECTOR [IF EXISTS] name, TERMINATE name|ALL.
+// DROP STREAM|TABLE|TYPE|CONNECTOR [IF EXISTS] name, TERMINATE [QUERY] name|ALL.
 func ksqlDestroyTarget(tokens []string) string {
 	rest := tokens[1:]
-	if strings.EqualFold(tokens[0], "DROP") {
+	switch {
+	case strings.EqualFold(tokens[0], "DROP"):
 		if len(rest) > 0 && strings.EqualFold(rest[0], "SOURCE") {
 			rest = rest[1:]
 		}
@@ -196,6 +197,14 @@ func ksqlDestroyTarget(tokens []string) string {
 		}
 		if len(rest) > 1 && strings.EqualFold(rest[0], "IF") && strings.EqualFold(rest[1], "EXISTS") {
 			rest = rest[2:]
+		}
+	case strings.EqualFold(tokens[0], "TERMINATE"):
+		// `TERMINATE QUERY <id>`：QUERY 只是可选修饰词，确认对象是后面的 id。
+		// 此前取第一个词，确认对象成了恒定字符串 "QUERY"——确认门要求用户确认
+		// 的是具体目标，恒定字符串等于没有门。`TERMINATE QUERY;` 后面没有别的
+		// 词时 QUERY 就是对象本身，原样保留。
+		if len(rest) > 1 && strings.EqualFold(rest[0], "QUERY") {
+			rest = rest[1:]
 		}
 	}
 	if len(rest) == 0 {
@@ -699,6 +708,9 @@ func (s *Service) KsqlCall(ctx context.Context, method string, req KsqlRequest) 
 					return nil, err
 				}
 				if st.target == "" || req.ConfirmTarget != st.target {
+					// 确认门拒绝属于策略拒绝：与 topics/delete、topics/recreate 的
+					// confirmTopic 不匹配同口径（审计 denied），不算执行错误。
+					denied = true
 					return nil, &InvalidParamsError{Msg: "confirmTarget must exactly match the object named by " + st.keyword}
 				}
 			}

@@ -1871,7 +1871,7 @@ MCP 专项收口轮：第七轮代码之后对在跑 dev 集群（127.0.0.1:9092
   `go vet` 与全包 `go test` 通过；MCP stdio smoke 13 PASS / 6 SKIP；`.dbxp`
   打包成功。
 
-### 0.1.61（预发版 kafka-v0.1.61-beta.1 = 3a24894，2026-12-19；正式版待发）
+### 0.1.61（预发版 kafka-v0.1.61-beta.1 = 3a24894，2026-12-19；补测修复随 kafka-v0.1.61-beta.2，2026-12-20；正式版待发）
 
 **范围**：kafbat / kafka-ui 功能对齐，#99–#104。dependabot #99–#102 rebase
 merge；#103 关闭未合并——fork 分支在 dependabot 合并后冲突且维护者无推送
@@ -1926,29 +1926,117 @@ merge；#103 关闭未合并——fork 分支在 dependabot 合并后冲突且�
   未覆盖子路径：跨目录迁移与真实 RF 变更（单 broker、单 log dir）、quota 的 client-id / ip
   维度、producer / streams 模板落地、ksql / metrics 的 basic / bearer 鉴权与代理路由。
 
-**补测发现的缺陷（2026-12-20，均未修；0.1.61 正式版暂缓，修复随 0.1.61-beta.2 发布）**：
+**补测发现的缺陷（2026-12-20；1–5 随 0.1.61-beta.2 修复，6–8 未修仅确认）**：
 
-1. **`topics/recreate` 后同一连接上消费该 topic 稳定返回空**（`backend/internal/kafkaconn/admin.go:388-438`、
-   `consume_pool.go:117`）：复现为建 topic → 生产 3 条 → 消费一次 → `topics/recreate` → 再生产
-   2 条 → 同连接 `messages/consume` 恒 `matched=0, scanned=0, timedOut=true`（group 模式、重连
-   同连接 id 均复现）；此时 `topics/offsets/list` 正确显示 2 条，换连接 id 或重启 sidecar 即可
-   读到。推测是共享 client / 消费池缓存的旧 topic ID 未失效（全仓无 `PurgeTopicFromCache`
-   调用），失效点未逐行定位。S26 暂不在重建前消费 `src`，修复后加回即回归用例。
+1. **`topics/recreate` 后同一连接上消费该 topic 稳定返回空**（随 0.1.61-beta.2 修复）。
+   复现为建 topic → 生产 3 条 → 消费一次 → `topics/recreate` → 再生产 2 条 → 同连接
+   `messages/consume` 恒 `matched=0, scanned=0, timedOut=true`。
+   - 根因：`messages/consume` 的非 group 形状把 `kgo.Client` 放进消费池按
+     「连接 + 参数签名」复用（`consume_pool.go`）；franz-go 把 topic ID 写死在 cursor 上
+     （创建时写入，之后不再采纳），producer 侧 `recBuf` 同样缓存 topic ID。topic 删除
+     重建换了 ID 后，旧 client 的 fetch 恒得 `UNKNOWN_TOPIC_ID`——前 5 次失败被静默
+     吞掉，正好覆盖 5 s 的扫描窗口，于是稳定返回空，且条目仍被视为「健康」而无限
+     复用。全仓没有任何 `PurgeTopicsFromClient` 调用：失效点 = 删除成功后没有代码
+     作废这些 client（admin.go 原 388-438 删除后直接进入重建循环）。
+   - 修复（`admin.go:403` `forgetTopics`、`consume_pool.go:54/139/169`
+     `consumePoolForgetTopics`、`messages.go:678`、`topics.go:215`）：池条目记录所
+     绑定的 topic；`forgetTopics` = 共享 client `PurgeTopicsFromClient`（清 producer /
+     consumer / 元数据缓存里的旧 topic 与旧 ID）+ 关闭该连接上绑定该 topic 的空闲池
+     条目（占用中的标记 `resetFailed`，释放后不再复用）；`topics/recreate` 在删除
+     成功后、`topics/delete` 在返回前调用。group 模式与 recent / 时间戳形状每次新建
+     client、不经过消费池，实测不受影响（earliest / default 在修复前后的二进制上都能
+     读到重建后的新消息）；补测记录里的「group 模式也复现」本轮未能复现——若当时用的
+     是 `offsetStrategy=latest`，空结果来自 Kafka 语义（组的已提交 offset 超出重建后
+     topic 的末端 → 重置到末端），与本缺陷无关。
+   - 回归：单测 `TestConsumePoolForgetTopics`；smoke S26 改回「重建前先消费 `src`
+     （读到 4 条）→ 重建 → 再生产 2 条 → 同连接消费必须且只读到这 2 条」，修复前
+     二进制必 FAIL（`matched=0 scanned=0 timedOut=True`）。确定性复现脚本修复前
+     12/12 恒空，修复后全部读到。
 2. **recreate 后约 5 s 内 `topics/describe` / `topics/offsets/list` 间歇报
-   `UNKNOWN_TOPIC_OR_PARTITION`**（3 次复现 1 次）。
-3. **ksql `TERMINATE QUERY <id>;` 的确认对象算成字面量 `"QUERY"`**（`ksql.go:188-205`）：传
-   `confirmTarget=<id>` 被拒，传 `"QUERY"` 才执行。
-4. confirm 不匹配的审计口径不一致：ksql（`ksql.go:702`）、Connect（`connect.go:545`）记
-   `error`，`topics/recreate` / `topics/delete`（`admin.go:397-399`）记 `denied`；返回码是
-   `-32602` 而非 blocked。
-5. **未装 authorizer 的集群上 `acls/template/create` 仍返回 `applied=true`**（`acl_extra.go:179`；
-   redpanda 无 authorizer 实测 `errors=[]`、审计记 ok，实际无 ACL）。
+   `UNKNOWN_TOPIC_OR_PARTITION`**（随 0.1.61-beta.2 修复）。
+   - 根因两层：(a) broker——`CreateTopics` 返回成功只代表 controller 已受理，分区
+     日志创建与 leader 选举仍在进行；(b) sidecar——kadm 的 `ListTopics` / `ListOffsets`
+     走 `RequestCachedMetadata`，**错误应答也按 `MetadataMinAge`（默认 5 s）缓存**，
+     过渡期里任一次失败查询会被随后 5 s 内的调用原样复用。严格探针（重建后立即
+     describe + offsets，不容错）15 轮命中 3 轮。
+   - 修复（`admin.go:390` `recreateReadyWait/Poll`、`:413` `awaitTopicReady`、
+     `:442` `topicReadyProblem`、`:532` 调用点）：`RecreateTopic` 在 `CreateTopics`
+     成功后每 100 ms 发一次**不经缓存**的全量 Metadata 请求（应答顺带刷新共享 client
+     的元数据缓存）并 `ListEndOffsets`，直到元数据列出全部分区、各有 leader 且无
+     错误、每个分区都答出 end offset 才返回（至多 10 s）；超时返回 `-32000`，消息以
+     `topic "X" was recreated but is not fully available yet:` 开头。修复后严格探针
+     15 轮 0 命中，recreate 耗时由约 60 ms 变为 180–420 ms。
+   - 回归：单测 `TestTopicReadyProblem`（纯判定）；smoke S26 重建后紧跟的 describe /
+     offsets 不再 `wait_until`、不容错。`topics/clone` 未加同款确认（smoke 仍用
+     `wait_until` 容忍），见遗留。
+3. **ksql `TERMINATE QUERY <id>;` 的确认对象算成字面量 `"QUERY"`**（随 0.1.61-beta.2 修复）。
+   - 根因：`ksqlDestroyTarget`（`ksql.go:188`）对 `TERMINATE` 一律取首关键字后的第一
+     个词，`QUERY` 被当成对象——确认门要求用户确认一个恒定字符串，等于没有门。
+   - 修复（`ksql.go:188-210`）：`TERMINATE QUERY <id>` 取 `<id>`；仅当 `QUERY` 后面
+     没有别的词（`TERMINATE QUERY;`）时 `QUERY` 才是对象。语句原文不改写、照旧转发
+     （`TERMINATE QUERY` 并非 ksqlDB 官方语法——官方为 `TERMINATE <id>|ALL`，真实
+     服务端会回语法错误；本轮只修确认对象）。`DROP STREAM|TABLE|SOURCE|CONNECTOR|TYPE
+     [IF EXISTS] name [DELETE TOPIC]` 解析复核无问题。
+   - 前端同步：`KsqlPanel.vue` 的 `parsed` 与 `mockKsql.ts` 的 `ksqlKeyword` 用同一
+     规则取确认对象（确认框与按钮启用条件随之生效）；未新增 / 修改 i18n key（提示语
+     `ksql.confirmTarget` 以 `{target}` 插值），七语无缺失。
+   - 回归：单测 `TestClassifyKsql`（扩 `TERMINATE [QUERY] id|ALL`、`DROP … IF EXISTS
+     … DELETE TOPIC`、`DROP CONNECTOR|TYPE`）、`TestKsqlTerminateConfirmTargetAndDeniedAudit`；
+     前端 `KsqlPanel.spec.ts`「confirms TERMINATE QUERY by the query id, never by the
+     constant word QUERY」；smoke S28（`confirmTarget="QUERY"` 必须 `-32602`、`<id>` 放行
+     且语句原样到达 mock）。
+4. **confirm 不匹配的审计口径不一致**（随 0.1.61-beta.2 修复）：ksql（`ksql.go:707`）、
+   Connect（`connect.go:547`）确认不匹配时先置 `denied` 再返回 `-32602`，审计由
+   `error` 改为 `denied`，与 `topics/recreate` / `topics/delete` 同口径；返回码不变
+   （协议 §7 冻结为 `-32602`）。回归：单测 `TestKsqlTerminateConfirmTargetAndDeniedAudit`、
+   `TestConnectConfirmMismatchAuditedAsDenied`；smoke S28（逐条断言 7 次不匹配的
+   action / target / result）、`smoke_connect.py` C6（不匹配审计 `denied`）。
+5. **未装 authorizer 的集群上 `acls/template/create` 仍返回 `applied=true`**（随
+   0.1.61-beta.2 修复）。
+   - 根因：`CreateACLTemplate`（`acl_extra.go` 原 179 行）不看创建结果也不回读，恒
+     返回 `applied:true`。Apache Kafka 无 authorizer 时每条 `CreateACLs` 报
+     `SECURITY_DISABLED`（进 `errors[]` 却仍 `applied:true`，本机 compose SASL broker
+     实测）；接受请求但不落地的 broker（redpanda 实测 `errors=[]`、审计 ok）连错误
+     都没有。
+   - 修复（`acl_extra.go:165-264`）：`applied` 以回读为准——全部创建成功后
+     `DescribeACLs` 回读（复用 `listAllACLs`，与导出 / 同步同一口径），5 s 预算内轮询
+     到全部绑定可见才 `applied=true`；回读报 `SECURITY_DISABLED` 立即判未确认（其余
+     读错误交给预算重试）；仍不见的绑定逐条进 `errors[]`（`not confirmed: …` /
+     `created but not present when read back …`），`applied=false`、审计 `error`。返回
+     形状与 RPC 成功语义不变，dry-run 不变。
+   - 回归：单测 `TestACLTemplateAppliedRequiresReadBack`、`TestPollACLBindings`；smoke
+     S16（compose SASL broker 无 authorizer：断言 `applied` 为 true 当且仅当
+     `errors=[]`，审计随之 ok / error）、S31（有 authorizer：落地即回读可见）。redpanda
+     实机路径本轮未验证（只允许起 compose 测试集群），由单测覆盖「接受但回读为空 /
+     回读 SECURITY_DISABLED」两条分支。
 6. 无 key 生产写入零长 key（`messages.go:300`）：`consume` 显示 key 为 null，`topics/analysis`
    计入非 null key。
-7. 门禁顺序不一致：`acls/csv/sync` 先查现状再判门禁（`acl_extra.go:388`）；`quotas/upsert` 先
-   门禁再校验参数（`:512`）；`acls/template/create` 相反。
+7. 门禁顺序不一致：`acls/csv/sync` 先查现状再判门禁（`acl_extra.go:472`，原 388 行，因
+   上文修复下移）；`quotas/upsert` 先门禁再校验参数（`:596`，原 512 行）；`acls/template/create`
+   相反（模板校验先于门禁）。
 8. 既有测试问题：S3 在全新集群恒 SKIP（`__consumer_offsets` 未建）；`smoke_mcp.py` 每轮在系统
    临时目录留下 11 个 `dbx-kafka-mcp-*` 目录。
+
+**beta.2 修复验证（2026-12-20；修复随 `fix(kafka)` 提交合入 `main`，版本与发布说明见 `chore(release): 0.1.61-beta.2 发布准备`；协调方独立复跑 Go 与前端结果一致）**：
+
+| 套件 | 结果 |
+| --- | --- |
+| Go 单测 | `gofmt -l` 无输出；`go build ./...` / `go vet ./...` 通过；`go test ./...` 顶层 485 PASS（另 223 子测试）/ 0 FAIL（beta.1 为 479 / 214）；`-race` 通过 |
+| 前端 | `pnpm typecheck` 通过；`pnpm test` 51 files / 444 tests 通过（beta.1 为 443） |
+| S21–S31（dev 集群连跑 5 轮） | 每轮 `total=11 PASS=11 FAIL=0 SKIP=0` |
+| CI 方式全量 ×2（`KAFKA_TEST_REQUIRE=1 smoke_container.py` + `smoke_connect.py`） | 每轮 `smoke_test.py` `total=31 PASS=27 FAIL=0 SKIP=4`（S3 / S12 / S14 / S15 为既定 SKIP）、`smoke_mcp.py` 19 PASS / 0 FAIL、`smoke_connect.py` C1–C7 + C5b + C5c 全 PASS |
+| 回归判别力 | 新版 S16 / S26 / S28 对修复前二进制均 FAIL（分别为无 authorizer 仍 `applied:true`、重建后 `matched=0 scanned=0 timedOut=true`、`confirmTarget="QUERY"` 放行 `TERMINATE QUERY`） |
+
+beta.2 修复后的遗留：
+
+- **外部删除重建不在覆盖内**：消费池条目只在插件自己的 `topics/delete`、`topics/recreate`
+  里被作废；topic 被其他工具删除并同名重建后，同连接上已池化的消费 client 仍持旧 topic ID，
+  消费会返回空，直到该条目被淘汰或重连（`connection/disconnect` 会清池）。
+- `topics/clone` 返回前不做就绪确认（smoke 仍用 `wait_until` 容忍 broker 过渡态）；流式会话
+  消费中的 topic 被重建时按既有熔断报错停止（`kafka/stream/error`），不自动跟随新 topic。
+- `TERMINATE QUERY <id>` 不是 ksqlDB 官方语法，真实服务端会回语法错误；插件只保证确认对象
+  是 `<id>`。
+- redpanda（接受 CreateACLs 但无 authorizer）的 `acls/template/create` 回读路径未实测。
 
 **已知限制与后续事项**：
 

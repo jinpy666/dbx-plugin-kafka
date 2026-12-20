@@ -156,12 +156,16 @@ def main():
                     assert error.code == -32000 and "allow delete" in str(error), error
             connection["external_config"]["allow_delete"] = True
             client.request("connection/connect", lifecycle_params(connection))
-            for method in ("connectors/delete", "offsets/reset"):
+            for method, action in [("connectors/delete", "connect/connectors/delete"), ("offsets/reset", "connect/offsets/reset")]:
+                mark = len(client.events)
                 try:
                     call(method, connector=source, confirmConnector="wrong")
                     raise AssertionError("confirmation was ignored: " + method)
                 except SidecarError as error:
                     assert error.code == -32602, error
+                # a confirmation mismatch is a denial (-32602), never an execution error
+                audits = [event.get("params", {}) for event in client.events[mark:] if event.get("method") == "kafka/audit"]
+                assert audits[-1].get("action") == action and audits[-1].get("result") == "denied", audits[-1:]
             assert state(source, "RUNNING")
             print("PASS C6: reconnect and destructive/read-only gates", flush=True)
             assert call("connectors/action", connector=source, action="stop")["success"]
