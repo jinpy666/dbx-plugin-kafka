@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import time
@@ -40,6 +41,12 @@ def wait_for(function, description, seconds=180):
 def ready():
     with urllib.request.urlopen(URL + "/connectors", timeout=2) as response:
         return response.status == 200
+
+def closed_loopback_port() -> int:
+    """A loopback port that is free right now (bind 0, read it, release it)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 def main():
     client = None
@@ -108,20 +115,54 @@ def main():
             assert {row["name"] for row in overview["connectors"]} == {source, broken}
             assert all(row["cluster"] == "local" and row["connectorClass"] for row in overview["connectors"])
             print("PASS C5b: all-clusters overview with stats and connector classes", flush=True)
+            local_only = connection["external_config"]["connect_clusters"]
+            connection["external_config"]["connect_clusters"] = json.dumps([
+                {"name": "local", "url": URL}, {"name": "dead", "url": f"http://127.0.0.1:{closed_loopback_port()}"}])
+            client.request("connection/connect", lifecycle_params(connection))
+            assert [row["name"] for row in call("clusters/list")["clusters"]] == ["local", "dead"]
+            rows = {row["name"]: row for row in call("overview")["clusters"]}
+            assert set(rows) == {"local", "dead"}, rows
+            # an unreachable cluster reports its own error and fails nothing else
+            assert rows["dead"]["error"] and not rows["dead"].get("version") and rows["dead"]["connectorsCount"] == 0, rows["dead"]
+            assert rows["local"]["version"] and not rows["local"].get("error"), rows["local"]
+            assert rows["local"]["connectorsCount"] == 2 and rows["local"]["failedTasksCount"] >= 1, rows["local"]
+            assert {row["name"] for row in call("overview")["connectors"]} == {source, broken}
+            connection["external_config"]["connect_clusters"] = local_only
+            client.request("connection/connect", lifecycle_params(connection))
+            print("PASS C5c: unreachable cluster is isolated to its own overview row", flush=True)
             connection["external_config"]["read_only"] = True
             client.request("connection/connect", lifecycle_params(connection))
-            try:
-                call("connectors/action", connector=source, action="pause")
-                raise AssertionError("read-only operation succeeded")
-            except SidecarError as error:
-                assert "read-only" in str(error)
+            mark = len(client.events)
+            for method, params, action in [
+                ("connectors/action", {"connector": source, "action": "pause"}, "connect/connectors/action/pause"),
+                ("connectors/delete", {"connector": source, "confirmConnector": source}, "connect/connectors/delete"),
+                ("offsets/reset", {"connector": source, "confirmConnector": source}, "connect/offsets/reset"),
+            ]:
+                try:
+                    call(method, **params)
+                    raise AssertionError("read-only operation succeeded: " + method)
+                except SidecarError as error:
+                    assert error.code == -32000 and "read-only" in str(error), error
+                audits = [event.get("params", {}) for event in client.events[mark:] if event.get("method") == "kafka/audit"]
+                assert audits[-1].get("action") == action and audits[-1].get("result") == "denied", audits[-1:]
             connection["external_config"]["read_only"] = False
+            connection["external_config"]["allow_delete"] = False
             client.request("connection/connect", lifecycle_params(connection))
-            try:
-                call("connectors/delete", connector=source, confirmConnector="wrong")
-                raise AssertionError("confirmation was ignored")
-            except SidecarError as error:
-                assert error.code == -32602
+            for method in ("connectors/delete", "offsets/reset"):
+                try:
+                    call(method, connector=source, confirmConnector=source)
+                    raise AssertionError("destructive operation succeeded without allow_delete: " + method)
+                except SidecarError as error:
+                    assert error.code == -32000 and "allow delete" in str(error), error
+            connection["external_config"]["allow_delete"] = True
+            client.request("connection/connect", lifecycle_params(connection))
+            for method in ("connectors/delete", "offsets/reset"):
+                try:
+                    call(method, connector=source, confirmConnector="wrong")
+                    raise AssertionError("confirmation was ignored: " + method)
+                except SidecarError as error:
+                    assert error.code == -32602, error
+            assert state(source, "RUNNING")
             print("PASS C6: reconnect and destructive/read-only gates", flush=True)
             assert call("connectors/action", connector=source, action="stop")["success"]
             wait_for(lambda: state(source, "STOPPED"), "source stopped")

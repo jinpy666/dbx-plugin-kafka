@@ -2,33 +2,66 @@
 # Local, connection-testable Kafka environment for the dbx-kafka plugin.
 #
 # Wraps docker-compose.kafka-test.yml (apache/kafka KRaft single node on
-# 127.0.0.1:9092 + redpanda Schema Registry on 127.0.0.1:19081) so a user can
-# stand the cluster up and immediately test a plugin connection from the DBX
-# host:
+# 127.0.0.1:9092 + redpanda Schema Registry on 127.0.0.1:19081, plus the SASL/
+# PLAIN 29092 and SSL/mTLS 30092 variants smoke_container.py uses) so a user
+# can stand the cluster up and immediately test a plugin connection from the
+# DBX host:
 #
 #   bash scripts/dev-cluster.sh up      # start + wait for real metadata
 #                                       # readiness + seed topics + print
 #                                       # connection parameters
 #   bash scripts/dev-cluster.sh status  # containers/ports + live metadata
 #                                       # probe + connection parameters
-#   bash scripts/dev-cluster.sh seed    # idempotently (re)create seed topics
+#   bash scripts/dev-cluster.sh seed    # idempotently (recreate seed topics
 #   bash scripts/dev-cluster.sh down    # compose down -v (tears everything
 #                                       # down including volumes)
 #
 # Readiness mirrors scripts/smoke_container.py: a real metadata request
 # (kafka-topics.sh --list inside the container), never a bare port probe.
-# PLAINTEXT only: no SASL/TLS, no credentials anywhere in this setup.
+# The main listener is PLAINTEXT without credentials; the SASL/TLS variants
+# use the throwaway values the compose file documents (same as CI).
+#
+# To run smoke scenarios S16/S17 directly against a dev cluster, export the
+# same variables the compose file consumes (KAFKA_TEST_SASL_PASSWORD and
+# KAFKA_TEST_TLS_CA / _CLIENT_CERT / _CLIENT_KEY pointing at ca.pem /
+# client.pem / client.key inside $KAFKA_TEST_TLS_SECRETS_DIR) before
+# scripts/smoke_test.py; without them S16/S17 SKIP by design.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-COMPOSE_FILE="$ROOT/kafka/docker-compose.kafka-test.yml"
-SEED_SCRIPT="$ROOT/kafka/scripts/kafka-seed/seed-topics.sh"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+COMPOSE_FILE="$ROOT/docker-compose.kafka-test.yml"
+SEED_SCRIPT="$ROOT/scripts/kafka-seed/seed-topics.sh"
 CONTAINER="${KAFKA_TEST_CONTAINER:-dbx-kafka-test}"
 SR_CONTAINER="dbx-kafka-sr-test"
 HOST="${KAFKA_TEST_HOST:-127.0.0.1}"
 PORT="${KAFKA_TEST_PORT:-9092}"
 INNER_BOOTSTRAP="localhost:9092"
 READY_TIMEOUT_SECS=120
+
+# compose 插值前置：docker-compose.kafka-test.yml 自引入 SASL（S16）与 TLS/mTLS
+# （S17）变体后，三个 ${VAR:?} 变量成了 up/down/status 的硬要求（缺一个就在
+# 插值阶段失败）。口令是与 scripts/smoke_container.py 相同的丢弃型测试值（本
+# 集群没有真实凭据）；TLS 证书复用编排器的生成函数，落在固定临时目录。
+export KAFKA_TEST_SASL_ADMIN_PASSWORD="${KAFKA_TEST_SASL_ADMIN_PASSWORD:-admin-smoke-secret}"
+export KAFKA_TEST_SASL_PASSWORD="${KAFKA_TEST_SASL_PASSWORD:-smoke-secret}"
+export KAFKA_TEST_SASL_USERNAME="${KAFKA_TEST_SASL_USERNAME:-smoke}"
+TLS_AUTO_DIR="${TMPDIR:-/tmp}/dbx-kafka-dev-cluster-tls"
+: "${KAFKA_TEST_TLS_SECRETS_DIR:=$TLS_AUTO_DIR}"
+export KAFKA_TEST_TLS_SECRETS_DIR
+
+generate_tls_secrets() { # 与 smoke_container.py 同源（openssl + keytool 一次性容器）
+  rm -rf "$KAFKA_TEST_TLS_SECRETS_DIR"
+  mkdir -p "$KAFKA_TEST_TLS_SECRETS_DIR"
+  python3 - "$ROOT/scripts" "$KAFKA_TEST_TLS_SECRETS_DIR" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import smoke_container  # noqa: E402
+
+smoke_container.generate_tls_secrets(Path(sys.argv[2]))
+PY
+}
 
 compose() { docker compose -f "$COMPOSE_FILE" "$@"; }
 
@@ -78,6 +111,10 @@ EOF
 }
 
 cmd_up() {
+  if [ "$KAFKA_TEST_TLS_SECRETS_DIR" = "$TLS_AUTO_DIR" ]; then
+    echo "==> generating throwaway TLS material into $KAFKA_TEST_TLS_SECRETS_DIR"
+    generate_tls_secrets
+  fi
   echo "==> docker compose up -d (${COMPOSE_FILE})"
   compose up -d
   wait_ready
@@ -124,6 +161,9 @@ cmd_seed() {
 cmd_down() {
   echo "==> docker compose down -v (${COMPOSE_FILE})"
   compose down -v
+  if [ "$KAFKA_TEST_TLS_SECRETS_DIR" = "$TLS_AUTO_DIR" ]; then
+    rm -rf "$KAFKA_TEST_TLS_SECRETS_DIR"
+  fi
   echo "==> cluster torn down (containers + volumes removed)"
 }
 

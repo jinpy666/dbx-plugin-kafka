@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Container orchestration for the Kafka smoke test (scenarios S1-S18).
+"""Container orchestration for the Kafka smoke test (scenarios S1-S31).
 
 Wraps docker-compose.kafka-test.yml (apache/kafka KRaft single node on
 127.0.0.1:9092):
@@ -17,6 +17,8 @@ Wraps docker-compose.kafka-test.yml (apache/kafka KRaft single node on
   generated CA;
 * topics are seeded via scripts/kafka-seed/seed-topics.sh (idempotent,
   no credentials);
+* the main broker runs an ACL authorizer with the PLAINTEXT principal as
+  super user, so S6 / S20 / S31 exercise kafka/acls/* instead of SKIPping;
 * after smoke_test.py, smoke_mcp.py runs against the same cluster so the
   MCP digest/cursor/two-phase-write scenarios hit a live broker;
 * --keep leaves the containers (and the TLS secrets dir) running for
@@ -191,15 +193,24 @@ def generate_tls_secrets(secrets_dir: Path) -> None:
             "-out", str(server_csr), "-subj", "/CN=localhost")
     # EKU includes clientAuth because the broker's inter-broker connection
     # reuses the server keystore as a TLS client; a serverAuth-only cert
-    # fails Java's extended-key-usage check on that path.
+    # fails Java's extended-key-usage check on that path. SKI/AKI are spelled
+    # out because strict verifiers (OpenSSL 4, which the readiness probe runs
+    # through on newer Pythons) reject a leaf that carries no Authority Key
+    # Identifier: "certificate verify failed: Missing Authority Key Identifier".
     (secrets_dir / "server.ext").write_text(
-        "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n")
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+        "extendedKeyUsage=serverAuth,clientAuth\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid,issuer\n")
     openssl("x509", "-req", "-in", str(server_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
             "-CAcreateserial", "-out", str(server_cert), "-days", "3",
             "-extfile", str(secrets_dir / "server.ext"))
     openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(client_key),
             "-out", str(client_csr), "-subj", "/CN=dbx-kafka-smoke-client")
-    (secrets_dir / "client.ext").write_text("extendedKeyUsage=clientAuth\n")
+    (secrets_dir / "client.ext").write_text(
+        "extendedKeyUsage=clientAuth\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid,issuer\n")
     openssl("x509", "-req", "-in", str(client_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
             "-CAcreateserial", "-out", str(client_cert), "-days", "3",
             "-extfile", str(secrets_dir / "client.ext"))

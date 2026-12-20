@@ -21,9 +21,57 @@
 | 压缩/解码（gzip/lz4/zstd/snappy、Base64） | 内置 | 部分内置/需脚本 | 需配置 | 版本相关 | 版本相关 | 内置/版本相关 | 版本相关 |
 | 只读/删除确认策略 | 内置（readOnly、allowDelete、两阶段） | 需人工约束 | 需人工约束 | 需配置/权限体系 | 需配置/角色体系 | 内置/计划相关 | 需人工约束 |
 | AI/MCP 自动化工具 | 内置（11 工具，两阶段写） | — | — | — | — | — | — |
+| 数据脱敏 | 内置（连接级 `data_masking`：MASK / REPLACE / REMOVE，先于一切过滤） | — | — | 版本相关 | — | 内置/计划相关 | — |
+| 内置 SerDes / CEL 智能过滤 | 内置（12 种内置 SerDes + kafbat 兼容 CEL 过滤，0.1.61 起） | 版本相关 | 版本相关 | 版本相关 | 版本相关 | 内置/计划相关 | — |
+| 集群运维（统计总览、topic 克隆/重建、副本数变更、日志目录、broker 配置、quota） | 内置（管理面板，0.1.61 起） | 命令行/外部脚本 | 命令行工具 | 版本相关 | 部分/版本相关 | 内置/计划相关 | — |
+| Kafka Connect / ksqlDB / 指标 | 内置（Connect 0.1.59 起；ksqlDB 与 Prometheus 指标 0.1.61 起；JMX 指标不支持） | — | — | 版本相关 | 版本相关 | 内置/计划相关 | — |
 | 认证矩阵（TLS、SASL PLAIN/SCRAM、Kerberos、OAUTHBEARER、MSK IAM） | 内置 | 内置/配置相关 | 配置相关 | 配置相关 | 配置相关 | 内置/版本相关 | 配置相关 |
 | DBX 宿主 secret binding | 原生 | — | — | — | — | — | — |
 | 七语插件界面 | 内置 | — | — | 社区翻译/版本相关 | 版本相关 | 内置/计划相关 | — |
+
+## kafbat UI 对标清单（0.1.61）
+
+参照 kafbat UI **v1.5.0**（kafbat/kafka-ui，Apache-2.0；与上表「kafka-ui
+（Provectus）」列不是同一项目）逐项对照，状态与
+`docs/KAFBAT_PARITY.en.md`（贡献者维护的 tracker，证据与下一道门以它为准）
+保持一致：
+
+- **Done**：已实现，并有单测 / 冒烟或真机实测证据；
+- **已有待对比**：插件原本就有该能力，尚未与参照逐项核对，不宣称完全对齐；
+- **Partial**：部分实现，或经 DBX 宿主间接提供；
+- **Pending**：未实现，列入后续里程碑。
+
+| 能力 | 状态 | 说明 / 依据 |
+| --- | --- | --- |
+| 多 Connect 集群、TLS/mTLS、basic/bearer 认证 | Done（0.1.59） | `connect_clusters` / `connect_credentials`；宿主 secret binding 安装验收待完成 |
+| 连接器 / 插件 / 配置发现、校验、增改删 | Done（0.1.59） | `kafka/connect/*`；smoke C2 / C3 / C7 |
+| 连接器与任务状态、失败任务隔离 | Done（0.1.59） | smoke C5 |
+| pause / resume / stop、各 restart 变体、任务重启、offset 重置 | Done（0.1.59） | offset 重置与删除需 allow_delete + 名称确认 |
+| 连接器 → topic / 消费组导航 | Done（0.1.59） | Connect 面板与 Topic 工具栏互通 |
+| 全集群总览（worker 版本、连接器 / 任务 / 失败计数、connector class、搜索排序、CSV 导出） | Done（0.1.61） | `kafka/connect/overview`；smoke C5b |
+| 只读、破坏性确认、脱敏 / 审计（Connect） | Done（0.1.59） | smoke C6 |
+| Topic / broker / 消费组 / 配置 / ACL 巡检与基础变更 | 已有待对比 | 既有套件；宣称对齐前需核对参照行为 |
+| 集群统计、topic 克隆 / 重建、副本数变更、日志目录列表 / 迁移、broker 配置修改 / 重置 | Done（0.1.61） | `kafka/cluster/stats`、`kafka/topics/{clone,recreate,replication/update}`、`kafka/brokers/{config/alter,logdirs,logdirs/move}` |
+| 消费组 lag 总览、topic→消费组、offset 删除、活跃生产者、topic 分析 | Done（0.1.61） | `kafka/groups/{lag,offsets/delete}`、`kafka/topics/{groups,producers/list,analysis/*}` |
+| ACL 模板（consumer / producer / streams）与 CSV 导出 / 同步；client quota | Done（0.1.61） | `kafka/acls/{template/create,csv/export,csv/sync}`、`kafka/quotas/*` |
+| 集群 / broker / topic 指标、Prometheus 图表 / 导出 / Pushgateway | Done（0.1.61） | `metrics_config` / `metrics_credentials`、`kafka/metrics/*`；仅 Prometheus exporter |
+| JMX 指标 | **Pending**（不支持） | JMX 需要 JVM；当前只支持 Prometheus exporter 抓取 |
+| 消息浏览 / 生产 / 流式 / 导出与既有过滤 | 已有待对比 | 既有套件 |
+| CEL 智能过滤（消费 / 导出 / 流式 / MCP digest）+ 测试端点 + 失败计数 | Done（0.1.61） | `celFilter`、`kafka/messages/filter/test` |
+| 前进 / 后退 / tailing seek 对齐 | 已有待对比 | Message milestone |
+| 后端脱敏（MASK / REPLACE / REMOVE，先于一切过滤） | Done（0.1.61） | `data_masking`；不覆盖 headers |
+| Schema 浏览 / 注册 / 兼容性 / 删除与现有编解码 | 已有待对比 | 既有套件 |
+| 其余 Schema Registry 认证、references 与 subject 策略 | **Pending** | Schema milestone |
+| 内置 key/value SerDes（hex / base64 / int / uint / uuid / msgpack / protobuf-raw / avro-embedded / `__consumer_offsets`） | Done（0.1.61） | `keySerde` / `valueSerde` |
+| Protobuf 文件 SerDe（本地 .proto）与 MirrorMaker 2 内部 SerDe | **Pending** | Codec milestone |
+| 自定义 Java SerDe JAR 兼容 | **Pending** | 需可选的托管 JVM |
+| ksqlDB 查询、命令与流 / 表浏览 | Done（0.1.61） | `ksqldb_servers` / `ksqldb_credentials`、`kafka/ksql/*` |
+| 云认证 / 托管服务差距 | **Pending** | 需对照真实托管环境验收，本地 mock 不足 |
+| 多集群、动态配置与文件导入 | Partial | 经 DBX 宿主连接流程提供；无替代 secret store |
+| API 文档与 MCP 面 | Partial | 经插件 RPC / MCP 提供，覆盖面需另行对比 |
+| 审计历史 / 导出 / 集成与发现集成 | Partial（评估待定） | 需核对参照实现 |
+| UI 登录与按用户资源 RBAC | 宿主侧缺口 | 需改 DBX 核心 / SDK，不在插件范围；只读开关不是 RBAC |
+| HEL1 签名包的安装 / 重启 / 持久化 / 资源 / 回滚验收 | **Pending** | 隔离的 DBX Web 0.6.69 验收门之后再放量 |
 
 ## 定位差异
 

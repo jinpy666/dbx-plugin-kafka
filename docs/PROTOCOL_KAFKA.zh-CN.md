@@ -3,6 +3,12 @@
 > 版本基准：kafka v0.2.0（Phase 1 + Phase 2 商用化）。素材来源与唯一权威：
 > `docs/IMPL_PLAN_DBX_KAFKA.zh-CN.md` §0.2/§5（实现必须与本文件同步；
 > 按 AGENTS.md 规则 2，**新增/变更方法必须同步本文档**）。
+>
+> **0.1.61 增量（kafbat/kafka-ui 功能对齐，#103 / #104）**：相对 0.1.60 新增
+> 33 个方法（契约 `shared/contracts/methods.json` 67 → 100）与 5 个可选连接
+> 字段，下文均以「0.1.61 新增」标注；功能对照与 Pending 路线图见
+> `docs/KAFBAT_PARITY.en.md`。Kafka Connect（0.1.59，14 个方法）见 §3.15 与
+> 文末「Native Kafka Connect RPC extension」。
 
 ## 1. 公共约定
 
@@ -25,7 +31,15 @@
 - **凭据红线**：`sasl_password`、`tls_client_key`、`sr_password`、
   `glue_secret_access_key`/`glue_session_token`、`msk_secret_access_key`/
   `msk_session_token`/`oauth_static_token` 等 secret binding 字段不落日志、
-  不进审计 result、不回显。
+  不进审计 result、不回显。0.1.59 / 0.1.61 新增的 `connect_credentials`、
+  `ksqldb_credentials`、`metrics_credentials`、`properties_import` 同属
+  secret binding：只在 `connection/connect|test` 时经 `connection_secrets`
+  下发到 sidecar 内存，不持久化、不进日志/审计/响应。
+- **connectionId 通用校验**：凡经统一 `decodeParams` 解码的方法（0.1.59 /
+  0.1.61 新增的全部领域方法都在内，包括不发起网络请求的
+  `kafka/messages/filter/test` 与 `kafka/metrics/settings`）——`connectionId`
+  缺失 → `-32602`（`Missing connectionId`）；请求体不是合法 JSON →
+  `-32602`。下文各方法不再逐条重复。
 
 ## 2. 生命周期方法（SDK/ldap 同款）
 
@@ -39,10 +53,13 @@
 （bootstrap_servers、security_protocol、sasl_*、tls_*、client_id、
 read_only、allow_delete，以及 Phase 2 的 connection_source、zk_servers、
 kerberos_* 、sr_url、sr_username，Phase 3 的 schema_registry、glue_*、
-oauth_token_source、msk_region、msk_access_key_id），`connection_secrets`
-为 secret binding 字段（sasl_password、tls_client_key、sr_password、
-glue_secret_access_key、glue_session_token、msk_secret_access_key、
-msk_session_token、oauth_static_token）。
+oauth_token_source、msk_region、msk_access_key_id，0.1.59 的
+connect_clusters，0.1.61 的 data_masking、ksqldb_servers、metrics_config），
+`connection_secrets`为 secret binding 字段（sasl_password、tls_client_key、
+sr_password、glue_secret_access_key、glue_session_token、
+msk_secret_access_key、msk_session_token、oauth_static_token，以及
+connect_credentials / ksqldb_credentials / metrics_credentials /
+properties_import）。
 
 `runtime.host` / `runtime.port` 是 DBX Host transport layers 建立后的最终本地
 拨号端点；无结构化代理 route 时，插件必须优先拨该端点，不能自行重建 SSH、
@@ -104,6 +121,43 @@ Host API 1.0 的 `plugin_connection_params` 只发送 `runtime.host:port`，且
 - 返回：`entries[]{name, value:string, source, sensitive:bool, isDefault:bool}`；
   `sensitive=true` 的条目 value 以掩码返回。
 - 错误：`brokerId` 缺失 → `-32602`；broker 不存在 → `-32000`。
+
+**`kafka/brokers/config/alter`**（0.1.61 新增；写，过 read_only）
+
+- 请求：`name:string`（必填，配置键）、`value?:string|null`（给出 = 设置；
+  **缺省或 `null` = 删除该动态配置、回落默认值**）、`brokerId?:int`
+  （缺省 = 集群级默认，即所有 broker 共享的 cluster-wide 动态配置）。
+- 语义：IncrementalAlterConfigs，单键一次一操作（SET / DELETE）。
+- 返回：`{success:true}`。
+- 错误：read_only → `-32000`（blocked）；`name` 缺失 → `-32602`；broker
+  不存在 / 配置不可动态修改等 broker 拒绝 → `-32000`（透传 broker 错误）。
+- 审计：action `kafka/brokers-config-alter`，target `<brokerId>/<name>`
+  （集群级为 `cluster-default/<name>`）；**value 不进审计**（broker 配置
+  可能含密钥，如 listener 密码），detail 恒空；blocked / error 同样落审计。
+
+**`kafka/brokers/logdirs`**（0.1.61 新增；只读）
+
+- 请求：`brokerIds?:int[]`（缺省/空 = 全部 broker）。
+- 语义：DescribeLogDirs——逐 broker 的 log dir 用量。
+- 返回：`logDirs[]{broker:int, dir:string, error?:string, size:long,
+  totalBytes:long, usableBytes:long, topics[]{topic:string, size:long,
+  partitions[]{partition:int, size:long, offsetLag:long, isFuture?:bool}}}`
+  （`size` = 该 dir 内全部副本字节合计；`error` 非空 = 该 broker / dir
+  描述失败，不影响其他行；行按 broker → dir → topic → partition 升序）。
+- 错误：连接不可用 / broker 不存在 → `-32000`。不受 read_only 限制，
+  不审计。
+
+**`kafka/brokers/logdirs/move`**（0.1.61 新增；写，过 read_only）
+
+- 请求：`brokerId:int`、`topic:string`、`partition:int`、`logDir:string`
+  （四项全必填，任一缺失 → `-32602`）。
+- 语义：AlterReplicaLogDirs——把该 broker 上的分区副本迁到**同一 broker
+  的另一个 log dir**（JBOD 场景）；数据搬迁由 broker 异步完成。
+- 返回：`{success:true}`（请求被 broker 接受）。
+- 错误：read_only → `-32000`（blocked）；任一副本级响应报错（目标 dir
+  不存在等）→ `-32000`（多个错误以 `; ` 拼接）。
+- 审计：action `kafka/brokers-logdirs-move`，target
+  `<brokerId>/<topic>-<partition>-><logDir>`。
 
 ### 3.2 topics
 
@@ -182,6 +236,114 @@ Host API 1.0 的 `plugin_connection_params` 只发送 `runtime.host:port`，且
   （单分区失败在行上标 `error`，不整体失败）。
 - 错误：时间解析失败 → `-32602`。
 
+**`kafka/topics/clone`**（0.1.61 新增；写，过 read_only）
+
+- 请求：`topic:string`（源 topic）、`newTopic:string`（新 topic，须与源
+  不同）、`partitions?:int`、`replicationFactor?:int`（可选覆盖，>0 才生效；
+  缺省沿用源 topic 的分区数 / 副本因子）。
+- 语义：按源 topic 的分区数、副本因子与 **topic 级动态配置**（非默认项）
+  新建 topic——**只复制规格，不复制消息**。源 topic 不存在 → `-32000`。
+- 返回：`{topic:string, partitions:int, replicationFactor:int,
+  config:map<string,string>}`（新 topic 的实际规格）。
+- 错误：read_only → `-32000`（blocked，先于参数校验）；`topic` /
+  `newTopic` 缺失或同名 → `-32602`；新 topic 已存在等 broker 拒绝 →
+  `-32000`。
+- 审计：action `kafka/topics-clone`，target `<源topic>-><新topic>`。
+
+**`kafka/topics/recreate`**（0.1.61 新增；critical 门禁 = read_only +
+allow_delete + confirmTopic）
+
+- 请求：`topic:string`、`confirmTopic:string`（须与 topic 同名）。
+- 语义：清空 topic 的另一种方式——读出原分区数 / 副本因子 / 动态配置后
+  删除，再按原规格重建。broker 删除是异步的，重建按 1s 间隔重试至多 30s
+  （期间报 TOPIC_ALREADY_EXISTS）；整个请求最长约 50s（20s admin 预算 +
+  30s 等待），调用方需相应放宽 invoke 超时。**已删除但重建失败**时返回
+  `-32000`，消息以 `topic "X" was deleted but could not be recreated:`（或
+  `… but recreation timed out`）开头——数据已丢，调用方必须据此告警。
+- 返回：`{topic, partitions:int, replicationFactor:int,
+  config:map<string,string>}`（重建后的规格）。
+- 错误：read_only 或 `allow_delete=false` → `-32000`（blocked）；
+  `topic` 缺失 → `-32602`；`confirmTopic` 缺失 / 不匹配 → `-32602`
+  （审计记 blocked）。
+- 审计：action `kafka/topics-recreate`，target `<topic>`，成功 detail
+  `partitions=N rf=N`。
+
+**`kafka/topics/replication/update`**（0.1.61 新增；写，过 read_only）
+
+- 请求：`topic:string`、`replicationFactor:int`（≥1）。
+- 语义：把 topic 各分区副本数调到目标值——增副本挑负载最低且未持有该分区
+  的在线 broker，减副本保留 preferred leader、从负载最高的副本移除，离线
+  broker 先剔除；负载口径为全集群副本分布。提交
+  AlterPartitionAssignments（**最低 broker 版本 2.4**），数据搬迁由 broker
+  异步完成，方法只返回提交的目标副本列表。
+- 返回：`{topic:string, replicationFactor:int, assignments[]{partition:int,
+  replicas:int[], error?:string}}`（按 partition 升序；单分区提交失败在行
+  上标 `error`，不整体失败）。
+- 错误：read_only → `-32000`（blocked，先于参数校验）；`topic` 缺失 /
+  `replicationFactor` <1 / 超过在线 broker 数 / 与当前值相同 → `-32602`；
+  topic 不存在 → `-32000`。
+- 审计：action `kafka/topics-replication-update`，target `<topic>`，
+  detail `rf=N`。
+
+**`kafka/topics/producers/list`**（0.1.61 新增；只读）
+
+- 请求：`topic:string`（必填）。
+- 语义：DescribeProducers（KIP-664，**最低 broker 版本 2.8**）——分区上
+  活跃（幂等 / 事务）producer 的状态。
+- 返回：`{producers[]{partition:int, leader:int, producerId:long,
+  producerEpoch:int, lastSequence:int, lastTimestamp:long,
+  coordinatorEpoch:int, currentTxnStartOffset:long},
+  errors[]{partition:int, error:string}}`（分区级错误逐行返回，不让单分区
+  失败吞掉整体结果）。
+- 错误：`topic` 缺失 → `-32602`；topic 不存在 / 连接不可用 → `-32000`。
+  不受 read_only 限制，不审计。
+
+**`kafka/topics/groups`**（0.1.61 新增；只读）
+
+- 请求：`topic:string`（必填）。
+- 语义：列出消费该 topic 的消费组及 lag（kafbat getTopicConsumerGroups
+  同义）。
+- 返回：`groups[]{group:string, state?:string, coordinator:int, members:int,
+  topics:string[], lag:long, error?:string}`——只含消费该 topic 的组，
+  `topics` / `lag` 只统计该 topic（`lag` = 各分区正 lag 之和）；组描述
+  失败在行上标 `error`。无匹配组 → 空数组。
+- 错误：`topic` 缺失 → `-32602`；连接不可用 → `-32000`。不受 read_only
+  限制，不审计。
+
+**`kafka/topics/analysis/start`、`kafka/topics/analysis/status`、
+`kafka/topics/analysis/cancel`**（0.1.61 新增；只读后台任务，不过门禁、
+不审计）
+
+- 请求：三者均只要 `topic:string`（必填，缺失 → `-32602`）。
+- **start**：对 topic 做一次全量扫描统计，立即返回当前快照（通常为
+  `state:"running"`；空 topic 可能直接 `completed`），调用方以 status 轮询。扫描范围是启动时刻的 `[start, end)` offset 快照；统计口径同
+  kafbat：消息数、offset / 时间戳范围、空 key/value 数、key/value 字节大小
+  分布（sum / min / max / avg / p50 / p75 / p95 / p99 / p999）、近似去重数
+  （HyperLogLog p=14，误差约 1%）与近 14 天每小时消息数；分位数基于 4096
+  容量蓄水池抽样。**消息内容只在 sidecar 内存中哈希，不落盘、不回传**。
+  同一连接同一 topic 同时只跑一个任务：已有任务 `running` 时 start 直接
+  返回其当前快照（幂等）；已结束的任务再次 start 会重新扫描。连续 5s 无
+  新记录即视为扫完（事务控制记录 / 压缩空洞场景）。
+- **status**：返回进度与完成后的统计；无任务 → `state:"none"`。
+- **cancel**：取消在途任务并返回状态（取消异步生效，返回值可能短暂仍为
+  `running`）；无任务等同 status。连接断开 / sidecar 退出时该连接的全部
+  任务自动取消。
+- 返回：`{topic:string, state:"none"|"running"|"completed"|"canceled"|"failed",
+  scanned:long, total:long, percent:float, startedAt?:long, finishedAt?:long,
+  error?:string, result?:{total:AnalysisStats, partitions:AnalysisStats[]}}`
+  （时间戳为 unix 毫秒；`total` = 扫描快照的消息总数，`percent` 一位小数）；
+  `AnalysisStats{partition?:int（仅 partitions[] 有）, totalMessages:long,
+  minOffset?:long, maxOffset?:long, minTimestamp?:long, maxTimestamp?:long,
+  nullKeys:long, nullValues:long, approxUniqKeys:long, approxUniqValues:long,
+  keySize:AnalysisSizeStats, valueSize:AnalysisSizeStats,
+  hourlyCounts?:[]{hourStart:long, count:long}（仅 total 有）}`；
+  `AnalysisSizeStats{sum, min, max, avg, p50, p75, p95, p99, p999:long,
+  samples:long}`。
+- 错误：`topic` 缺失 → `-32602`；topic 不存在 / 连接不可用 / 起止 offset
+  取不到 → `-32000`。扫描阶段的失败不报 RPC 错误，置
+  `state:"failed"` + `error`。
+- **已知限制**：在途任务数无并发上限（评审 P2，排入后续版本）。
+
 ### 3.3 groups
 
 **`kafka/groups/list`**
@@ -225,6 +387,30 @@ Host API 1.0 的 `plugin_connection_params` 只发送 `runtime.host:port`，且
   播种 committed offsets」是受支持用法，创建事实记入审计明细
   （`group created by reset`）。
 
+**`kafka/groups/lag`**（0.1.61 新增；只读）
+
+- 请求：无附加字段。
+- 语义：全部消费组的 lag 概要（ListGroups + Lag）。
+- 返回：`groups[]`（行形状同 §3.2 `kafka/topics/groups`；`topics` / `lag`
+  为该组全部已提交 topic 的汇总）；无消费组 → 空数组。
+- 错误：连接不可用 → `-32000`。不受 read_only 限制，不审计。
+
+**`kafka/groups/offsets/delete`**（0.1.61 新增；critical 门禁 = read_only +
+allow_delete + confirmGroup）
+
+- 请求：`group:string`、`topic:string`（均必填）、`confirmGroup:string`
+  （须与 group 同名）。
+- 语义：删除该组在 topic **全部分区**上的已提交 offset（OffsetDelete，
+  **最低 broker 版本 2.4**）。组仍有活跃成员订阅该 topic 时 broker 拒绝，
+  错误落在分区行上。只删 offset，不动消息数据。
+- 返回：`rows[]{partition:int, ok:bool, error?:string}`（按 partition
+  升序）。
+- 错误：read_only 或 `allow_delete=false` → `-32000`（blocked，先于参数
+  校验）；参数缺失 → `-32602`；`confirmGroup` 缺失 / 不匹配 → `-32602`
+  （审计记 blocked）；topic 不存在 → `-32000`。
+- 审计：action `kafka/groups-offsets-delete`，target `<group>/<topic>`，
+  detail `partitions=N`。
+
 ### 3.4 acls
 
 **`kafka/acls/list`**
@@ -246,6 +432,63 @@ Host API 1.0 的 `plugin_connection_params` 只发送 `runtime.host:port`，且
 - 请求：`filter{}`（同 list 的形状，同样拒绝过宽）。
 - 返回：`matched[]{...同 acl 条目}`（删除前匹配到的条目）。
 - 错误：read_only 或 `allow_delete=false` → `-32000`（blocked）；审计。
+
+**`kafka/acls/template/create`**（0.1.61 新增；dryRun 免门禁，实写过 read_only）
+
+- 请求：`kind:string`（`consumer` | `producer` | `streams`，大小写不敏感）、
+  `principal:string`（必填，须形如 `User:name`）、`host?:string`（缺省
+  `*`）、`dryRun?:bool`（`true` = 只返回将创建的 ACL，不提交、不过门禁、
+  不审计）。模板字段（均可选；展开为空 → `-32602`）：
+
+  | kind | 字段 | 生成的 ALLOW ACL |
+  | --- | --- | --- |
+  | `consumer` | `topics?:string[]` / `topicsPrefix?:string`；`groups?:string[]` / `groupsPrefix?:string` | topic 与 group 的 `READ` + `DESCRIBE`（列表项为 LITERAL，前缀为 PREFIXED） |
+  | `producer` | `topics?` / `topicsPrefix?`；`transactionalId?:string` / `transactionalIdPrefix?:string`；`idempotent?:bool` | topic 的 `WRITE` + `DESCRIBE` + `CREATE`；transactionalId 的 `WRITE` + `DESCRIBE`；`idempotent=true` 另加 CLUSTER `kafka-cluster` 的 `IDEMPOTENT_WRITE` |
+  | `streams` | `applicationId:string`（**必填**，缺失 → `-32602`）；`inputTopics?:string[]`；`outputTopics?:string[]` | 输入 topic `READ`、输出 topic `WRITE`，以及 `applicationId` 前缀的 GROUP 与 TOPIC `ALL`（PREFIXED） |
+
+- 返回：`{acls:ACLBinding[], applied:bool, errors:string[]}`——`acls` 为
+  模板展开的全部条目（形状同 acls/list，`permission` 恒 `ALLOW`）；
+  `applied` = 是否已提交；逐条创建失败不整体失败，`errors[]` 每项为
+  `<CSV 行>: <错误>`。
+- 错误：`principal` 缺失 / 格式不对、`kind` 非法、streams 缺
+  `applicationId`、模板展开为空 → `-32602`（dryRun 之前即校验）；实写时
+  read_only → `-32000`（blocked）。
+- 审计：action `kafka/acls-template-create`，target `<kind>/<principal>`，
+  detail `acls=N failed=M`（dryRun 不审计）。
+
+**`kafka/acls/csv/export`**（0.1.61 新增；只读）
+
+- 请求：无附加字段。
+- 语义：导出**全部** ACL（DescribeACLs any-filter，不受 acls/list 的过宽
+  拒绝门禁约束）为 kafbat 兼容 CSV。
+- 返回：`{content:string, filename:"acls.csv", count:int}`。表头固定
+  `Principal,ResourceType,PatternType,ResourceName,Operation,PermissionType,Host`，
+  枚举用 Kafka Java 名（`TOPIC` / `LITERAL` / `READ` / `ALLOW`），按行字典
+  序，`\n` 换行。
+- 错误：连接不可用 / broker 拒绝 → `-32000`。不受 read_only 限制，
+  不审计。
+- **已知限制**：`content` 未做电子表格公式注入中和（以 `=` / `+` / `-` /
+  `@` 开头的 principal / 资源名），用表格软件打开前请自行核查（评审 P2）。
+
+**`kafka/acls/csv/sync`**（0.1.61 新增；dryRun 出计划免门禁；执行 = 写门禁
++（有删除项时）allow_delete）
+
+- 请求：`content:string`（必填，kafbat 兼容 CSV：表头可选、空行忽略、枚举
+  大小写不敏感）、`dryRun?:bool`。
+- 语义：**CSV 是期望全集**——现状缺的创建、CSV 里没有的删除（kafbat
+  syncAclWithAclCsv 同义）。空 / 纯空白 `content` 视为缺参而非「删除全部」
+  （防漏传字段误清空集群 ACL）；确需清空请传仅含表头的 CSV。
+- 流程：解析 → 拉取全部 ACL → diff 出 `toAdd` / `toDelete` →
+  `dryRun=true` 或 diff 为空时直接返回计划（`applied:false`，不过门禁、
+  不审计）；否则先过 read_only 写门禁，**`toDelete` 非空时再过
+  `allow_delete`**，通过后逐条 CreateACLs / DeleteACLs。
+- 返回：`{toAdd:ACLBinding[], toDelete:ACLBinding[], applied:bool,
+  errors:string[]}`（逐条失败不整体失败，`errors[]` 每项为
+  `<CSV 行>: <错误>`）。
+- 错误：`content` 缺失、列数不是 7、存在空列、枚举非法 → `-32602`（消息
+  带 1 起始行号）；门禁拒绝 → `-32000`（blocked）；连接不可用 → `-32000`。
+- 审计：action `kafka/acls-csv-sync`，target `cluster`，detail
+  `added=N deleted=M failed=K`（dryRun / 无变更不审计）。
 
 ### 3.5 messages
 
@@ -305,6 +548,10 @@ Host API 1.0 的 `plugin_connection_params` 只发送 `runtime.host:port`，且
   scanned/matched 计数完整，徽标语义同 timedOut 优先展示；
   `retentionTruncated`=命中留存达到服务端字节预算（256MiB 兜底）——messages 为
   预算内子集、matched 计数完整，调用方应提示缩小范围或分批拉取）。
+- **0.1.61 增量字段**：`filterErrors?:int`（`celFilter` 求值失败的记录数，
+  这些记录按不匹配处理、不中断消费）、`masked?:bool`（连接配置的
+  `data_masking` 规则命中本 topic，返回的 key / value 已脱敏）。参数
+  `keySerde` / `valueSerde` / `celFilter` 与处理顺序见 §4。
 - 错误：参数互斥冲突（见 §4）→ `-32602`；连接不可用 → `-32000`。
 
 **`kafka/messages/consume/cancel`**
@@ -325,14 +572,29 @@ Host API 1.0 的 `plugin_connection_params` 只发送 `runtime.host:port`，且
 - 返回：`{content:string, filename:string, contentType:string, scanned:int, matched:int, exported:int, hasMore:bool, retentionTruncated?:bool}`；
   filename 形如 `dbx-kafka-<topic>-<yyyyMMdd-HHmmss>.json|.csv`。
   宿主 1.0 无 save-file 能力，前端以 Blob URL 下载。`retentionTruncated` 语义同
-  consume：导出内容为预算内子集，计数完整。
+  consume：导出内容为预算内子集，计数完整。0.1.61 增量字段 `filterErrors?`、
+  `masked?` 语义同 consume。
 - 错误：format 非法 / limit 超限 → `-32602`。
+
+**`kafka/messages/filter/test`**（0.1.61 新增；离线求值，不过门禁、不审计）
+
+- 请求：`filterCode:string`（CEL 脚本，必填）、`key?:string`、
+  `value?:string`、`headers?:map<string,string>`、`partition?:int`、
+  `offset?:long`、`timestampMs?:long`（手写样例记录，字段含义同 `celFilter`
+  的 `record`，见 §4）。`connectionId` 仍须非空（通用 `decodeParams`
+  校验），但**不要求连接处于 active 状态**、不发起任何网络请求。
+- 语义：对样例求值 CEL 智能过滤器（kafbat executeSmartFilterTest 同义），
+  供编辑器内联提示。
+- 返回：`{result:bool, error?:string}`——**编译错 / 求值错不作为 RPC
+  错误**，放在 `error` 里（`result=false`）；`filterCode` 缺失同样走
+  `error`（`filterCode is required`）。
 
 ### 3.6 stream（流式消费会话）
 
 **`kafka/stream/start`**
 
-- 请求：`ConsumeParams`（同一次性消费）。
+- 请求：`ConsumeParams`（同一次性消费；0.1.61 起 `keySerde` / `valueSerde` /
+  `celFilter` 与连接级 `data_masking` 脱敏同样对流式会话生效，语义见 §4）。
 - 返回：`{sessionId:string}`。
 - 会话上限 20，超出 → `-32000`；参数互斥冲突 → `-32602`。
 
@@ -350,7 +612,7 @@ Host API 1.0 的 `plugin_connection_params` 只发送 `runtime.host:port`，且
 **`kafka/stream/status`**
 
 - 请求：`sessionId:string`。
-- 返回：`{status:{sessionId, topic, paused:bool, totalScanned:int, totalMatched:int, bufferSize:int, partitionOffsets:map<partition,int>}}`（未知 sessionId → `-32000`）。
+- 返回：`{status:{sessionId, topic, paused:bool, totalScanned:int, totalMatched:int, filterErrors?:int, bufferSize:int, bufferCapacity:int, partitionOffsets:map<partition,int>}}`（未知 sessionId → `-32000`；`filterErrors` = `celFilter` 求值失败计数，0.1.61 新增；`bufferCapacity` = ring 容量，既有字段在此补登）。
 
 **`kafka/stream/list`**
 
@@ -586,6 +848,273 @@ AWS Glue schema management is available"；双配置歧义/未知 registry →
 - fetch 错误指数退避 **500ms → 30s**；
 - **read_only 策略下禁止 commit**（`ConsumeParams.commit=true` → `-32000`）。
 
+### 3.11 cluster（集群概览，0.1.61 新增）
+
+**`kafka/cluster/stats`**（只读）
+
+- 请求：无附加字段。
+- 语义：一次 Metadata 请求聚合出集群概览（分区健康 + 副本统计），不拨
+  额外 RPC。
+- 返回：`{clusterId?:string, controller:int, brokerCount:int, topicCount:int,
+  internalTopicCount:int, partitionCount:int, onlinePartitionCount:int,
+  offlinePartitionCount:int, underReplicatedPartitions:int, replicaCount:int,
+  inSyncReplicaCount:int, outOfSyncReplicaCount:int,
+  brokers[]{nodeId:int, host:string, port:int, rack?:string,
+  controller?:bool, leaders:int, replicas:int, outOfSync:int,
+  leaderSkew:float, replicaSkew:float}}`。`topicCount` 不含内部 topic
+  （另计 `internalTopicCount`）；offline = 无 leader 或 LeaderNotAvailable；
+  under-replicated = ISR 数 < 副本数；`leaderSkew` / `replicaSkew` = 该
+  broker 相对均值的偏差百分比（一位小数）；`brokers` 按 nodeId 升序；
+  元数据加载失败的 topic 不计入。
+- 错误：连接不可用 → `-32000`。不受 read_only 限制，不审计。
+
+### 3.12 quotas（client quotas，0.1.61 新增）
+
+quota 实体 `QuotaEntity{user?:string, clientId?:string, ip?:string}`：字段
+缺省 = 该维度不参与；给出**空串 `""`** = 该维度的 default 实体（如
+`{"user":""}` = 所有用户）。
+
+**`kafka/quotas/list`**（只读）
+
+- 请求：无附加字段。
+- 语义：DescribeClientQuotas 全量（实现注释标注 Kafka 2.6+）。
+- 返回：`{quotas[]{user?:string, clientId?:string, ip?:string,
+  quotas:map<string,float>}}`（键如 `producer_byte_rate`、
+  `consumer_byte_rate`、`request_percentage`）；行按 user → client-id → ip
+  的实体键排序。
+- 错误：连接不可用 / broker 不支持 → `-32000`。不受 read_only 限制，
+  不审计。
+
+**`kafka/quotas/upsert`**（写，过 read_only）
+
+- 请求：`user?` / `clientId?` / `ip?`（**至少一项**）、
+  `quotas:map<string,float>`（键非空、值 ≥0）。
+- 语义：`quotas` 是该实体的**期望全集**——列出的键设置，现有但未列出的
+  键**移除**；`quotas` 为空对象 = 移除该实体全部 quota（kafbat
+  upsertClientQuotas 同义）。与现状无差异时不发请求。
+- 返回：`{success:true}`。
+- 错误：read_only → `-32000`（blocked，先于参数校验）；实体三项全缺 /
+  键为空 / 值为负 → `-32602`；broker 拒绝 → `-32000`。
+- 审计：action `kafka/quotas-upsert`，target 为实体键（三个维度依次为
+  `user=<值或->|client-id=<值或->|ip=<值或->`，`-` = 该维度未指定），
+  detail `keys=N`。
+
+### 3.13 ksql（ksqlDB，0.1.61 新增）
+
+ksqlDB 服务器在连接表单配置（`ksqldb_servers` / `ksqldb_credentials`，见
+§9.4）。本组方法 `connectionId` 必填且**连接须处于 active 状态**（未连接
+→ `-32000` "Kafka connection is not active"）；除 `servers/list` 外
+`server:string` 必填（已保存的服务器名，未知 → `-32602` "Unknown ksqlDB
+server for this connection"）。凭据只在 sidecar 内存，经
+`connection_secrets.ksqldb_credentials` 下发；连接带 `runtime.proxy` 时
+ksqlDB 请求同样走该 SOCKS5 路由。
+
+**`kafka/ksql/servers/list`**（只读，不发起网络请求）
+
+- 请求：无附加字段。
+- 返回：`{servers[]{name:string, url:string, auth?:string}}`（auth ∈
+  `none` | `basic` | `bearer`；只含公开设置，不含凭据）。
+
+**`kafka/ksql/info`**（只读）
+
+- 请求：`server:string`（必填）。
+- 语义：`GET /info`。
+- 返回：`{version:string, kafkaClusterId:string, ksqlServiceId:string,
+  serverStatus:string}`。
+- 错误：ksqlDB 不可达 / 非 2xx / 响应非 JSON → `-32000`。
+
+**`kafka/ksql/streams/list` / `kafka/ksql/tables/list`**（只读）
+
+- 请求：`server:string`（必填）。
+- 语义：执行 `LIST STREAMS;` / `LIST TABLES;`。
+- 返回：`{streams[]{name, topic, keyFormat, valueFormat,
+  isWindowed?:bool}}` / `{tables[]}`（行形状相同）。
+- 错误：ksqlDB 返回错误表 → `-32000`（`ksqlDB: <message>`）。
+
+**`kafka/ksql/execute`**（按语句分类：读语句直通；写语句过 read_only；
+DROP / TERMINATE 另需 allow_delete + confirmTarget）
+
+- 请求：`server:string`（必填）、`ksql:string`（**单条**语句，必填，
+  ≤64 KiB）、`streamsProperties?:map<string,any>`（≤64 项，随请求下发
+  ksqlDB）、`maxRows?:int`（推查询行数上限，缺省 100，1–1000）、
+  `timeoutMs?:int`（执行超时，缺省 15000，1000–120000）、
+  `confirmTarget?:string`（DROP / TERMINATE 的名称确认）。**无 dry-run**。
+- **语句分类**（按首个关键字）：
+
+  | 类别 | 关键字 | 通道 | 门禁 |
+  | --- | --- | --- | --- |
+  | 推查询 | `SELECT`、`PRINT` | `POST /query`（流式 JSON 数组），`kind:"query"` | 无 |
+  | 只读语句 | `SHOW`、`LIST`、`DESCRIBE`、`EXPLAIN`、`ASSERT` | `POST /ksql`，`kind:"statement"` | 无 |
+  | 销毁语句 | `DROP`、`TERMINATE` | `POST /ksql` | read_only + `allow_delete` + `confirmTarget` 与语句中的对象名**完全一致** |
+  | 其他写语句 | `CREATE`、`INSERT`、`ALTER`、`PAUSE`、`RESUME`、`SET`、`DEFINE` 等 | `POST /ksql` | read_only |
+
+  `confirmTarget` 取对象名原文（反引号已去除）：`DROP STREAM orders` →
+  `orders`；`TERMINATE ALL` → `ALL`。不匹配 → `-32602`。
+- 返回：`{kind:"query"|"statement", statement:string,
+  tables:KsqlTable[], truncated:bool, durationMs:long}`——`statement` 是
+  **大写的首关键字**（如 `"SELECT"`），不是语句原文；
+  `KsqlTable{header:string, columnNames:string[], values:any[][],
+  error?:bool}`（ksqlDB 响应折算为表头 + 列名 + 行；`error:true` 的表 =
+  ksqlDB 返回的执行错误，消息在 `values[0][0]`）；`truncated=true` = 推
+  查询达到 `maxRows` 或 `timeoutMs` 到点被截断（返回已到达的部分行）。
+  `PRINT` 输出为单列 `record` 的文本行表。
+- 错误：语句为空 / 超长 / 引号或注释未闭合 / 多语句，`maxRows` /
+  `timeoutMs` / `streamsProperties` 越界 → `-32602`；门禁拒绝 → `-32000`
+  （blocked）；ksqlDB 的 SQL 业务错误（HTTP 400 等）**不是 RPC 错误**，以
+  `error:true` 的表正常返回；连接失败 / 超时 / 其他非 2xx / 响应超过
+  4 MiB → `-32000`。
+- 审计（仅写语句）：action `kafka/ksql/execute/<小写关键字>`（如
+  `kafka/ksql/execute/drop`），target = 服务器名（DROP / TERMINATE 追加
+  `/<对象名>`）；**语句原文不进审计**（可能含 connector 密钥）。
+- 已知限制：`PRINT` 单行超过 1 MiB 时被静默丢弃（评审 P3，不处理）。
+
+### 3.14 metrics（指标 / Prometheus，0.1.61 新增）
+
+指标设置在连接表单配置（`metrics_config` / `metrics_credentials`，见
+§9.4）。本组方法 `connectionId` 必填且连接须 active（未连接 → `-32000`）。
+三类数据源全部可选、可任意组合：`scrape`（每个 broker 主机上的 Prometheus
+exporter）、`prometheus`（图表用的 Prometheus 服务器）、`pushgateway`
+（按需推送目标）。样本形状
+`MetricSample{name:string, labels?:map<string,string>, value:float}`
+（NaN / ±Inf 以字符串 `"NaN"` / `"+Inf"` / `"-Inf"` 表示）。**全部方法不受
+read_only 限制**（不写 Kafka）；仅 `metrics/push` 产生审计。
+
+**`kafka/metrics/settings`**（只读，不发起网络请求）
+
+- 请求：无附加字段。
+- 返回：`{scrape?:{type, port:int, path?, ssl?:bool, auth?},
+  prometheus?:{url, auth?, clusterLabel?}, pushgateway?:{url, auth?, job?},
+  clusterLabel:string}`——未配置的段为 `null`；`clusterLabel` = 图表查询
+  过滤的 `cluster` 标签值（`prometheus.clusterLabel`，缺省连接名；未配置
+  `prometheus` 时为空串）。凭据不出。
+
+**`kafka/metrics/cluster`**（只读）
+
+- 请求：无附加字段。
+- 语义：kafbat **inferred metrics**——由 admin API 推导的集群指标（名称 /
+  标签 / HELP 文案与 kafbat 一致），不依赖任何 exporter：
+  `broker_count`、`broker_bytes_disk` / `broker_bytes_usable` /
+  `broker_bytes_total`（`node_id`）、`topic_count`、
+  `kafka_topic_partitions`、`kafka_topic_partition_next_offset` /
+  `kafka_topic_partition_oldest_offset` /
+  `kafka_topic_partition_in_sync_replica` /
+  `kafka_topic_partition_replicas` / `kafka_topic_partition_leader`
+  （`topic`、`partition`）、`topic_bytes_disk`、`group_count`、`group_state`
+  （`ConsumerGroupState` 序数）/ `group_member_count` / `group_host_count`
+  （`group`）、`kafka_consumergroup_current_offset` /
+  `kafka_consumergroup_lag`（`consumergroup`、`topic`、`partition`）。
+- 返回：`{metrics:MetricSample[], collectedAt:long}`（unix 毫秒）。
+- 错误：连接不可用 / 元数据失败 → `-32000`；log dir、消费组等子步骤失败
+  时降级为缺少对应样本，不整体失败。
+
+**`kafka/metrics/broker`**（只读）
+
+- 请求：`brokerId:int`（必填；缺失或未知 → `-32602`）。
+- 语义：该 broker 的 log dir 段统计 + exporter 抓取结果 + IO 速率。
+- 返回：`{brokerId:int, segmentSize?:long, segmentCount?:long,
+  bytesInPerSec?:float, bytesOutPerSec?:float, metrics:MetricSample[],
+  scraped:bool, error?:string}`——`bytesInPerSec` / `bytesOutPerSec` =
+  `BrokerTopicMetrics` 的 15 分钟速率；未配置 `scrape` 时 `metrics` 为空、
+  `scraped:false`；抓取失败**不报 RPC 错误**，置 `error` 且
+  `scraped:false`。
+- 错误：参数错 → `-32602`；连接不可用 → `-32000`。
+
+**`kafka/metrics/export`**（只读）
+
+- 请求：无附加字段。
+- 语义：inferred metrics + 全部 broker 的 exporter 样本（追加 `node_id`
+  标签）合成 Prometheus 文本格式（0.0.4，按指标名分组并带 `# HELP` /
+  `# TYPE`）。
+- 返回：`{text:string, count:int, warnings:string[]}`（单 broker 抓取失败
+  进 `warnings`，不影响其余 broker）。
+
+**`kafka/metrics/push`**（按需推送 Pushgateway；**不过 read_only 门禁**，
+产生审计）
+
+- 请求：无附加字段。
+- 语义：取 export 同款样本，剔除 Pushgateway 自身保留的指标族
+  （`process_*`、`go_*`、`push_*`、`pushgateway_*`、`promhttp_*`），样本内
+  的 `cluster` 标签改写为 `exported_cluster`，
+  `PUT /metrics/job/<job>/cluster/<clusterLabel>`（整组替换）。
+- 返回：`{success:true, pushed:int, warnings:string[]}`。
+- 错误：未配置 `pushgateway` → `-32602`；Pushgateway 不可达 / 非 2xx →
+  `-32000`。
+- 审计：action `kafka/metrics/push`，target `<job>/<clusterLabel>`。
+
+**`kafka/metrics/graphs/list`**（只读，不发起网络请求）
+
+- 请求：无附加字段。
+- 返回：`{graphs[]{id:string, type:"instant"|"range",
+  defaultPeriod?:string, parameters[]{name:string}}}`——4 个预置图：
+  `broker_bytes_disk_ts`（range，P7D）、`broker_bytes_disk`（instant）、
+  `kafka_topic_partition_current_offset`（instant）、
+  `kafka_topic_partition_current_offset_per_topic_ts`（range，P7D，参数
+  `topic`）；未配置 `prometheus` → 空数组。
+
+**`kafka/metrics/graphs/data`**（只读）
+
+- 请求：`id:string`（预置图 id，未知 → `-32602`）、
+  `parameters?:map<string,string>`（图声明的参数**全部必给**；多余参数或
+  自带 `cluster` → `-32602`；值 ≤512 字符）、`from?` / `to?:string`
+  （RFC3339）。
+- 语义：`instant` 图 → `POST /api/v1/query`（`time` = `to`，缺省 now）；
+  `range` 图 → `POST /api/v1/query_range`（`from` 缺省 `to` − 7 天，须早于
+  `to` 且跨度 ≤366 天，否则 `-32602`；`step` = 跨度 / 200、下限 15s）。
+- 返回：**Prometheus HTTP API 的原始 JSON**（`{status, data:{resultType,
+  result[]}, …}`，键面以 Prometheus 为准）；Prometheus 对非法查询返回的
+  400 / 422 JSON 错误体同样原样透传（不是 RPC 错误）。
+- 错误：未配置 `prometheus` / 参数错 → `-32602`；Prometheus 不可达 /
+  其他非 2xx / 响应非 JSON → `-32000`。
+
+### 3.15 connect（Kafka Connect：0.1.59 引入，0.1.61 增 overview）
+
+Connect 集群在连接表单配置（`connect_clusters` / `connect_credentials`，
+见 §9.4）。本组方法 `connectionId` 必填且连接须 active（未连接 →
+`-32000` "Kafka connection is not active"）；除 `clusters/list` 与
+`overview` 外 `cluster:string` 必填（已保存的集群名，未知 → `-32602`）。
+完整方法表见文末「Native Kafka Connect RPC extension」，配置与安全行为见
+`docs/KAFKA_CONNECT.en.md`。写操作（`config/set`、
+`connectors/create|delete`、`connectors/action`、`tasks/restart`、
+`offsets/reset`）统一过 read_only；`connectors/delete` 与 `offsets/reset`
+另需 `allow_delete` 且 `confirmConnector` 与 `connector` **完全一致**
+（否则 `-32602`）。审计 action = 方法名（如
+`kafka/connect/offsets/reset`，`connectors/action` 追加 `/<action>`），
+target `<cluster>/<connector>`，不含配置与错误文本。
+
+**`kafka/connect/overview`**（0.1.61 新增；只读，不需 `cluster`）
+
+- 请求：无附加字段。
+- 语义：全部已配置 Connect 集群的总览（worker 版本 + 连接器 / 任务计数与
+  失败计数）与跨集群连接器合并列表（kafbat getConnects(withStats) +
+  getAllConnectors 同义）。各集群并发查询，单个集群不可达只在自身行标
+  `error`，不影响其他集群；单集群超过 2000 个连接器时该集群报错。
+- 返回：`{clusters[]{name, url, version?, commit?, kafkaClusterId?,
+  connectorsCount:int, failedConnectorsCount:int, tasksCount:int,
+  failedTasksCount:int, error?:string},
+  connectors[]{name, cluster:string, type?, state?, workerId?, trace?,
+  tasks[]{id:int, state, workerId, trace?}, topics:string[],
+  consumerGroup?, connectorClass?, error?, tasksCount:int,
+  failedTasksCount:int}}`——连接器按 cluster → name 排序；连接器自身状态
+  `FAILED` 或读取失败计入 `failedConnectorsCount`，任务状态 `FAILED` 计入
+  `failedTasksCount`。
+- 错误：连接未 active → `-32000`。不受 read_only 限制，不审计。
+
+**`kafka/connect/offsets/reset`**（0.1.59 引入，0.1.61 契约表重列；
+critical 门禁）
+
+- 请求：`cluster`、`connector`、`confirmConnector`（须与 `connector`
+  完全一致）。
+- 语义：`DELETE /connectors/<connector>/offsets`（重置前应先停掉该
+  connector，见 `KAFKA_CONNECT.en.md`）。
+- 返回：`{success:true, supported:true}`；worker 不支持该端点
+  （HTTP 404 / 405 / 501）→ `{success:false, supported:false,
+  message:"This Kafka Connect endpoint is unavailable on this
+  worker/version"}`（不把「不可用」报成成功）。
+- 错误：read_only 或 `allow_delete=false` → `-32000`（blocked）；
+  `confirmConnector` 缺失 / 不匹配 → `-32602`；其他 HTTP 错误 → `-32000`。
+- 审计：action `kafka/connect/offsets/reset`，target
+  `<cluster>/<connector>`。
+
 ## 4. ConsumeParams 完整字段表
 
 一次性消费（`kafka/messages/consume`、`kafka/messages/export`）与流式
@@ -616,6 +1145,9 @@ AWS Glue schema management is available"；双配置歧义/未知 registry →
 | `decode` | enum | `none` | `none` / `base64`（对 valueText 的二次解码展示） |
 | `decompression` | enum | — | `gzip` / `lz4` / `zstd` / `snappy`（payload 先解压再解码） |
 | `schema` | object? | — | **Phase 2**：`{subject?, version?, format?}`（SR 挂载，语义见 §3.5 consume；format 取值 `avro`/`json`/`protobuf`，可空 = 按注册元数据；解码失败置 `decodeError`，不中断消费） |
+| `celFilter` | string? | — | **0.1.61**：kafbat 兼容的 CEL 智能过滤器，脚本只见一个变量 `record`（`partition` / `offset` / `timestampMs` int；`keyAsText` / `valueAsText` string，key / value 为 null 时不存在；`key` / `value` = 文本是 JSON 时解析成 CEL 值（整数保持 int），否则原文本；`headers` map）。须返回 bool，≤8 KiB，单次求值成本上限 1,000,000；启用 strings / encoders 扩展。编译 / 类型错 → `-32602`（带 CEL 原始报错）；在文本 / 字段过滤**之后**对解码后的 value 求值，求值失败的记录按不匹配处理并计入 `filterErrors`；与 `commit=true` 互斥 |
+| `keySerde` | enum? | `string` | **0.1.61**：key 的内置 SerDe，取值 `string` / `hex` / `base64` / `int32` / `int64` / `uint32` / `uint64` / `uuid` / `msgpack` / `protobuf-raw` / `avro-embedded` / `consumer-offsets`（大小写不敏感，空 = `string`）。先于脱敏与过滤生效，脱敏和过滤看到的是反序列化后的 key；解码失败置 `decodeError`，不中断消费 |
+| `valueSerde` | enum? | `string` | **0.1.61**：value 的内置 SerDe（取值同上），在 `decode` / `decompression` 之后应用；**不可与 `schema` 同给**（`schema.subject` 非空时拒绝）；解码失败置 `decodeError`，不中断消费 |
 
 `fieldFilters[]`：
 
@@ -629,6 +1161,29 @@ AWS Glue schema management is available"；双配置歧义/未知 registry →
 
 `commit=true` 与任何过滤条件（filter/keyFilter/valueFilter/headerFilter/
 fieldFilters/时间戳或 offset 范围）同给 → `-32602`（commit 与过滤互斥）。
+0.1.61 起 `celFilter` 同属过滤条件（与 `commit=true` 互斥）。
+
+**0.1.61：SerDes / 脱敏 / CEL 的处理顺序与错误码**
+
+- 处理顺序：keySerde（key）→ decode / decompression → valueSerde →
+  schema 解码（与 valueSerde 互斥）→ 脱敏 → 文本过滤 → 字段过滤 →
+  celFilter。keySerde 先行使脱敏与过滤看到的是反序列化后的 key；脱敏
+  先于一切过滤，过滤不能用来探测被脱敏的内容。
+- **脱敏不是参数而是连接配置**：`data_masking`（§9.4）的规则在记录读出
+  后、任何过滤之前对匹配 topic 的 key / value 生效，覆盖 consume / export /
+  stream / MCP digest 四条出口；consume / export 响应命中时带
+  `masked:true`（stream 会话状态无对应标记）。
+- 内置 SerDe 取值（与 kafbat 内置 SerDe 同名）：`string`（UTF-8 文本，
+  缺省）、`hex`（`0A 1B …`，大写、空格分隔）、`base64`、`int32` / `int64` /
+  `uint32` / `uint64`（大端）、`uuid`（16 字节二进制 UUID）、`msgpack`
+  （→ JSON）、`protobuf-raw`（无 schema 的 wire format →
+  `protoc --decode_raw` 风格文本）、`avro-embedded`（内嵌 schema 的 Avro
+  容器文件 → JSON，取首条记录）、`consumer-offsets`（`__consumer_offsets`
+  的 key / value → JSON）。null key / 墓碑值保持 null。
+- 错误码（以实现为准）：`celFilter` 编译错 / 非布尔返回 → `-32602`；
+  serde 名非法、`valueSerde` 与 `schema` 冲突在实现里走业务错 `-32000`
+  （`consumeSerdes` 用 `errf`，不是 `InvalidParamsError`）；SerDe 逐条
+  解码失败不报 RPC 错误，置消息的 `decodeError`。
 
 ## 5. 消息形状（MessageView，二进制保真）
 
@@ -656,6 +1211,10 @@ fieldFilters/时间戳或 offset 范围）同给 → `-32602`（commit 与过滤
 - 单条消息体上限 **512KB**，超出截断且 `truncated:true`；
 - `valueText` 恒为 UTF-8 安全预览、`valueBase64` 恒完整（二进制消息不被
   `string(record.Value)` 类直转损坏）。
+- **0.1.61 注意**：指定 `keySerde` / `valueSerde`（或既有 `schema` 挂载）
+  或连接级脱敏命中时，`key` / `keyBase64` / `valueText` / `valueBase64`
+  反映的是**转换后**的值（SerDe 输出 / schema 解码结果 / 脱敏结果），原始
+  字节不再随消息返回——需要二进制保真时不要选 SerDe。
 
 ## 6. 事件（sidecar → 宿主 notification）
 
@@ -732,26 +1291,73 @@ handlers)`；回报走 §3.10 的 `kafka/ui/state/report`。工具面全表与�
 
 | 配置 | 效果 |
 | --- | --- |
-| `read_only=true` | produce / topics create/alter/delete / partitions update / groups delete / offsets reset / acls create/delete / **schema register、schema compatibility/set** 一律拒绝；**禁止 commit** |
-| `allow_delete=false` | topics/delete、**topics/records/clear**、groups/delete、acls/delete、**schema/delete、schema/delete/version** 额外拒绝；read_only 下本项无效（两者与门） |
-| `confirmTopic` | topics/delete 与 topics/records/clear 必须携带与 topic 同名的确认字段，否则 `-32602` |
+| `read_only=true` | produce / topics create/alter/delete / partitions update / groups delete / offsets reset / acls create/delete / **schema register、schema compatibility/set** 一律拒绝；**禁止 commit**。0.1.59 / 0.1.61 追加：Connect 写操作（config/set、connectors/create\|delete\|action、tasks/restart、offsets/reset）、topics clone / recreate / replication/update、groups offsets/delete、brokers config/alter、logdirs/move、acls template/create（实写）、acls csv/sync（执行）、quotas/upsert、**ksql 写语句**（DROP / TERMINATE / CREATE / INSERT / ALTER / PAUSE / RESUME / SET / DEFINE …） |
+| `allow_delete=false` | topics/delete、**topics/records/clear**、groups/delete、acls/delete、**schema/delete、schema/delete/version** 额外拒绝；0.1.59 / 0.1.61 追加：**topics/recreate、groups/offsets/delete、acls/csv/sync（计划含删除项时）、ksql DROP / TERMINATE、connect connectors/delete 与 offsets/reset**；read_only 下本项无效（两者与门） |
+| `confirmTopic` | topics/delete 与 topics/records/clear 必须携带与 topic 同名的确认字段，否则 `-32602`；**0.1.61：topics/recreate 同款** |
+| `confirmGroup` | groups/delete 必须携带与 group 同名的确认字段（2026-09-26 补齐）；**0.1.61：groups/offsets/delete 同款**；否则 `-32602` |
+| `confirmTarget` | **0.1.61**：ksql/execute 的 DROP / TERMINATE 必须与语句中的对象名完全一致，否则 `-32602` |
+| `confirmConnector` | **0.1.59**：connect connectors/delete 与 offsets/reset 必须与 connector 完全一致，否则 `-32602` |
+
+**0.1.59 / 0.1.61 新增写操作门禁矩阵**（未列出的新方法均为只读，不过门禁、
+不审计）：
+
+| 方法 | read_only | allow_delete | 名称确认 | dry-run | 审计 action |
+| --- | --- | --- | --- | --- | --- |
+| `kafka/topics/clone` | 拒绝 | — | — | 无 | `kafka/topics-clone` |
+| `kafka/topics/recreate` | 拒绝 | 拒绝 | `confirmTopic` | 无 | `kafka/topics-recreate` |
+| `kafka/topics/replication/update` | 拒绝 | — | — | 无 | `kafka/topics-replication-update` |
+| `kafka/groups/offsets/delete` | 拒绝 | 拒绝 | `confirmGroup` | 无 | `kafka/groups-offsets-delete` |
+| `kafka/brokers/config/alter` | 拒绝 | — | — | 无 | `kafka/brokers-config-alter`（不含 value） |
+| `kafka/brokers/logdirs/move` | 拒绝 | — | — | 无 | `kafka/brokers-logdirs-move` |
+| `kafka/acls/template/create` | 实写拒绝 | — | — | **有**（只出计划，免门禁、不审计） | `kafka/acls-template-create` |
+| `kafka/acls/csv/sync` | 执行时拒绝 | 计划含删除项时拒绝 | — | **有**（只出计划，免门禁、不审计） | `kafka/acls-csv-sync` |
+| `kafka/quotas/upsert` | 拒绝 | — | — | 无 | `kafka/quotas-upsert` |
+| `kafka/ksql/execute` | 写语句拒绝 | DROP / TERMINATE 拒绝 | DROP / TERMINATE 需 `confirmTarget` | 无 | `kafka/ksql/execute/<关键字>` |
+| `kafka/metrics/push` | **不拒绝**（不写 Kafka） | — | — | — | `kafka/metrics/push` |
+| `kafka/connect/*` 写操作 | 拒绝 | connectors/delete、offsets/reset 拒绝 | `confirmConnector` | 无 | `kafka/connect/<方法>` |
+
+门禁与参数校验的先后：admin 族（topics clone / recreate /
+replication/update、groups offsets/delete、brokers config/alter /
+logdirs/move、quotas/upsert）**门禁先于参数校验**——只读连接上即使参数
+不全也先报 blocked 并落审计；acls 模板 / CSV 同步、ksql、Connect 则参数
+先于门禁。所有门禁拒绝都产生 `kafka/audit` 事件（result `denied`）。
+`kafka/topics/analysis/*` 是只读后台扫描，只读连接亦可使用。
 
 schema 写操作审计 action：`kafka/schema-register`、`kafka/schema-compatibility-set`、
 `kafka/schema-delete`（detail 只含 subject@version/id/level，不含 schema 内容
 与凭据）。topics/records/clear 审计 action：`kafka/topics.records.clear`
-（detail `partitions=N`）。
+（detail `partitions=N`）。0.1.59 / 0.1.61 新增写操作的审计 action 见上表
+矩阵最右列；其中 `brokers/config/alter` 不记 value、`ksql/execute` 不记
+语句原文（都可能含密钥）。
 
 ## 8. 与实现的同步约定
 
 - 后端方法注册表与本文件及 `IMPL_PLAN_DBX_KAFKA.zh-CN.md` §5.2 三方一致；
   `backend/internal/kafkaconn/manifest_contract_test.go` 会读取
   `manifest.json` 做七语与字段契约校验（含 Phase 2 新字段/GSSAPI 选项）。
-- smoke（`scripts/smoke_test.py`）按本文件场景编号 S1-S11（S11 = Phase 2
-  SR 场景，SR 不可达时 SKIP）；未注册方法（`-32601`）单场景 SKIP。
-  MCP 工具面场景 K1-K11 见 `scripts/smoke_mcp.py`（离线 + 容器场景，
-  未注册 SKIP）。
+- **机器可读契约是单一事实源**：`shared/contracts/methods.json`（现存
+  100 个方法；0.1.61 为 67 → 100）。新增 / 修改方法**先改该文件**——
+  `backend/contract_methods_test.go` 用 AST 断言 `main.go` Handle 的方法面
+  与清单全等，并实调 verifiable 方法断言成功响应顶层键 ⊆ `keys`；
+  `frontend/src/lib/methodContract.spec.ts` 断言 mock 返回键 ⊆ 同一清单。
+  本文 §3 是该清单的人读版：新增方法须同时登记 `methods.json` 与本文
+  （AGENTS.md 规则 2）。`validate_repo.py` 只校验仓库身份与路径，**不**
+  校验文档与契约的同步——同步靠人工评审与本条约定。
+- 0.1.61 新增 33 个方法的落点：§3.1（brokers ×3）、§3.2（topics ×8）、
+  §3.3（groups ×2）、§3.4（acls ×3）、§3.5（messages filter/test）、
+  §3.11–§3.15（cluster ×1、quotas ×2、ksql ×5、metrics ×7、connect
+  overview）；`kafka/connect/offsets/reset` 为 0.1.59 既有方法，本版仅因
+  契约表尾逗号变更在 diff 中重列。
+- smoke（`scripts/smoke_test.py`）场景号已扩展到 S1–S20（S11 = Phase 2
+  SR 场景，SR 不可达时 SKIP）；未注册方法（`-32601`）单场景 SKIP。MCP
+  工具面场景 K1–K19 见 `scripts/smoke_mcp.py`、Connect 验收 C1–C7 + C5b
+  见 `scripts/smoke_connect.py`（离线 + 容器场景，未注册 SKIP）。预发版
+  kafka-v0.1.61-beta.1 的 Release CI 口径：S1–S20 `total=20 PASS=15
+  FAIL=0 SKIP=5`、MCP 19 PASS、Connect 全 PASS。
+  **0.1.61 新增方法的 smoke 覆盖由补测任务另行登记**，结果见
+  `docs/PROGRESS-P-KAFKA.zh-CN.md` 的 0.1.61 条目。
 
-## 9. manifest 连接字段（Phase 1 + Phase 2 + Phase 3(Glue) 汇总）
+## 9. manifest 连接字段（Phase 1 + Phase 2 + Phase 3(Glue) + 0.1.59 / 0.1.61 增量汇总）
 
 条件显隐/必填采用宿主 1.1 特性 `visible_when` / `required_when`（单字段条件
 `{field, one_of[]}`，无 AND 组合；宿主缺位时 optional 降级为不显隐、由
@@ -767,11 +1373,11 @@ sidecar 兜底校验）。SR 后端由新增决策字段 **`schema_registry`**�
 | sasl_mechanism | select | config | PLAIN | security_protocol ∈ SASL | PLAIN/SCRAM-SHA-256/SCRAM-SHA-512/**GSSAPI**/**OAUTHBEARER**（Phase 3） |
 | sasl_username / sasl_password | text / password | config / **secret** | — | security_protocol ∈ SASL | SASL 凭据；required_when 见下方矩阵（GSSAPI/OAUTHBEARER 不需要账密） |
 | tls_ca_cert / tls_client_cert | textarea | config | — | security_protocol ∈ SSL | PEM |
-| tls_client_key | password | **secret** | — | security_protocol ∈ SSL | PEM 私钥 |
+| tls_client_key | textarea | **secret** | — | security_protocol ∈ SSL | PEM 私钥（0.1.59 起也接受 DBX 服务器上的绝对文件路径） |
 | tls_insecure_skip_verify | boolean | config | false | security_protocol ∈ SSL | 仅开发用 |
 | client_id | text | config | — | — | 上报 client.id |
 | read_only | boolean | config | true | — | 写门禁 |
-| allow_delete | boolean | config | false | — | 删除门禁 |
+| allow_delete | boolean | config | false | read_only ∈ [false] | 删除门禁（表单仅在关闭只读后显示该开关） |
 | connection_source | select | config | bootstrap | — | **bootstrap / zookeeper**（Phase 2） |
 | zk_servers | textarea | config | — | connection_source ∈ [zookeeper] | `host:port[/chroot]` 逗号分隔 |
 | kerberos_service_name | text | config | kafka | sasl_mechanism ∈ [GSSAPI] | GSSAPI 服务名（有默认值，不必填） |
@@ -796,6 +1402,13 @@ sidecar 兜底校验）。SR 后端由新增决策字段 **`schema_registry`**�
 | msk_session_token | password | **secret** | — | oauth_token_source ∈ [msk_iam] | 可选 STS 会话令牌 |
 | oauth_static_token | password | **secret** | — | oauth_token_source ∈ [static_token] | 静态 bearer token；required_when 见矩阵（凭据红线：secret binding） |
 | **properties_import** | textarea | **secret** | — | —（常显，恒可选） | **粘贴 properties 导入**（Lane 3）：Kafka 客户端 properties 片段直贴对话框；语义见 §9.3 |
+| **connect_clusters** | textarea | config | — | —（常显，恒可选） | **0.1.59**：Kafka Connect 集群列表 JSON 数组 `[{name,url,auth?}]`（≤16 个）；校验见 §9.4，语义见 `docs/KAFKA_CONNECT.en.md` |
+| connect_credentials | textarea | **secret** | — | —（常显，恒可选） | **0.1.59**：以集群名为键的凭据对象（凭据红线：secret binding），见 §9.4 |
+| **data_masking** | textarea | config | — | —（常显，恒可选） | **0.1.61**：数据脱敏规则 JSON 数组（kafbat DataMasking 形状），规则本身不含凭据；见 §9.4 |
+| **ksqldb_servers** | textarea | config | — | —（常显，恒可选） | **0.1.61**：ksqlDB 服务器列表 `[{name,url,auth?}]`（≤16 个，形状校验同 connect_clusters）；见 §9.4 |
+| ksqldb_credentials | textarea | **secret** | — | —（常显，恒可选） | **0.1.61**：以服务器名为键的凭据对象（凭据红线：secret binding）；见 §9.4 |
+| **metrics_config** | textarea | config | — | —（常显，恒可选） | **0.1.61**：指标设置对象 `{scrape?, prometheus?, pushgateway?}`；见 §9.4 |
+| metrics_credentials | textarea | **secret** | — | —（常显，恒可选） | **0.1.61**：以 `scrape` / `prometheus` / `pushgateway` 为键的凭据对象（凭据红线：secret binding）；见 §9.4 |
 
 ### 9.1 required_when 矩阵（agent I，与 sidecar 兜底校验一一对应）
 
@@ -885,6 +1498,65 @@ SR provider 解析以 `schema_registry` 开关为准（`resolveSchemaProvider`�
   与键名，值一律不透出）；未使用导入时省略。工作台连接面板对当前连接
   展示「已映射 N 项 / 已忽略 M 项」。
 
+### 9.4 JSON 型服务设置与脱敏（0.1.59 Connect / 0.1.61 ksqlDB、指标、脱敏）
+
+三组 HTTP 服务设置（Connect、ksqlDB）与指标设置共用「JSON 文本框 + 可选
+secret 凭据对象」的形态。校验发生在 `connection/connect|test`，非法即
+`-32602` **拒绝连接**（不静默忽略——防拼写错误悄悄关掉认证或脱敏）；
+未配置时全部可选，旧行为不变。
+
+- **`connect_clusters` / `ksqldb_servers`**（形状同构）：JSON 数组
+  `[{name, url, auth?}]`，每连接 ≤16 个、整体 ≤256 KiB。`name` 唯一且匹配
+  `^[A-Za-z0-9_.-]{1,128}$`；`url` 仅 `http` / `https`，禁止 userinfo、
+  query、fragment、`..` 路径与超过 2048 字符（可含反向代理基础路径，结尾
+  `/` 去除）；`auth` ∈ `none`（缺省）| `basic` | `bearer`。**凭据不得写进
+  URL**。
+- **`connect_credentials` / `ksqldb_credentials`**（secret binding，≤1 MiB）：
+  以服务名为键的对象，键必须是已配置的服务名；值为
+  `{username?, password?, bearerToken?, tlsCaCert?, tlsClientCert?,
+  tlsClientKey?}`。`basic` 必须给 username + password；`bearer` 必须给不含
+  换行的 token；mTLS 必须证书与私钥成对。TLS 值接受 PEM 或 **DBX 服务器上
+  的绝对路径**（0.1.59 起限普通文件 ≤1 MiB，私钥路径同样只走 secret
+  binding）。HTTP 请求拒绝重定向、忽略环境代理；连接带 `runtime.proxy`
+  时走该 SOCKS5 路由。
+- **`metrics_config`**（≤64 KiB，未知字段拒绝）：`{scrape?, prometheus?,
+  pushgateway?}`，三者皆缺 = 未启用。
+  - `scrape{type?, port:int, path?, ssl?:bool, auth?}`：每个 broker 主机上
+    的 Prometheus exporter，抓取地址
+    `<http|https>://<broker host>:<port><path>`；`type` 仅 `prometheus`
+    （缺省；**JMX 需 JVM，不支持**），`port` 1–65535，`path` 缺省
+    `/metrics`（须以 `/` 开头、无 query）。
+  - `prometheus{url, auth?, clusterLabel?}`：图表用的 Prometheus 服务器；
+    `clusterLabel` = 预置图查询里 `cluster="..."` 的取值，缺省连接名
+    （≤256 字符）。
+  - `pushgateway{url, auth?, job?}`：按需推送目标；`job` 缺省 `kafbat`
+    （仅字母 / 数字 / 下划线）。
+  - 三段 `url` 校验同上（仅 http(s)、禁 userinfo / query / fragment）；
+    三段 `auth` ∈ `none`（缺省）| `basic` | `bearer`，凭据放
+    **`metrics_credentials`**（secret binding，≤1 MiB）：以 `scrape` /
+    `prometheus` / `pushgateway` 为键，值形状同上。
+- **`data_masking`**（config；kafbat DataMasking 形状）：JSON 数组，每项
+  `{type:"MASK"|"REPLACE"|"REMOVE", fields?:string[] |
+  fieldsNamePattern?:string, topicKeysPattern?:string,
+  topicValuesPattern?:string, replacement?:string,
+  maskingCharsReplacement?:string[4]}`。
+  - `type` 语义：`MASK` = 按字符类别替换（大写 / 小写 / 数字 / 其他分别
+    换成 `maskingCharsReplacement[0..3]`，缺省 `["X","x","n","-"]`，空白
+    分隔符保留）；`REPLACE` = 整值换成 `replacement`（缺省
+    `***DATA_MASKED***`）；`REMOVE` = JSON 对象里移除该字段（非 JSON 值
+    换成 `null`）。
+  - 字段选择：`fields` 或 `fieldsNamePattern` 二选一（同给报错）；都不给
+    = 该值全部字段。载荷是 JSON 对象 / 数组时逐字段处理并按序应用全部
+    命中规则，否则只用首条命中规则的字符串策略。
+  - 生效范围：`topicKeysPattern` / `topicValuesPattern`（至少给一个）匹配
+    的 topic 的 key / value；pattern 为**全串匹配**正则（Go RE2 语法，不支持
+    lookahead 等 Java 特性）。null key / 墓碑值保持 null。
+  - **作用时机**：记录读出后、任何过滤（文本 / 字段 / CEL）之前；覆盖
+    consume / export / stream / MCP digest（见 §4）。规则非法（JSON 结构
+    错、未知字段、type 非法、正则编译失败等）→ `connection/connect|test`
+    直接 `-32602`。
+  - 已知限制：**不覆盖 headers**（评审 P3，不处理）。
+
 
 ## Native Kafka Connect RPC extension
 
@@ -896,6 +1568,7 @@ All methods below use the existing JSON-RPC transport and connection lifecycle.
 | Method suffix under `kafka/connect/` | Additional input | Result |
 | --- | --- | --- |
 | `clusters/list` | none | `clusters[]` (public settings only) |
+| `overview` | none (added in 0.1.61; no `cluster`) | `clusters[]` (worker version, connector/task and failure counts, per-cluster `error`), `connectors[]` across all clusters |
 | `test` | none | `version`, `commit`, `kafkaClusterId` |
 | `connectors/list` | none | `connectors[]`, including per-row errors |
 | `connectors/get` | `connector` | `connector` |
@@ -915,3 +1588,11 @@ All methods below use the existing JSON-RPC transport and connection lifecycle.
 `supported`, and optional `message`; `supported:false` means no successful mutation.
 Invalid input uses -32602 and operational failures use the existing -32000 mapping.
 No new event names, Host API permissions, plugin IDs or MCP tools are introduced.
+
+Gating: every mutation (config/set, connectors/create|delete|action, tasks/restart,
+offsets/reset) is refused on a read-only connection; connectors/delete and
+offsets/reset additionally require `allow_delete` and a `confirmConnector` that
+exactly matches `connector` (otherwise -32602). Audited as the method name with
+target `<cluster>/<connector>`, never configuration or error text. Connection
+settings (`connect_clusters` / `connect_credentials`) and the 0.1.61 `overview`
+method are documented in §9.4 and §3.15 above.

@@ -61,6 +61,27 @@ stdio 模式下 5 个 UI 类工具（`kafka_ui_*`）照常列出但返回明确
 `saslUsername`/`saslPassword`、`tlsCaCert`/`tlsClientCert`/`tlsClientKey`、
 `schemaRegistry`/`schemaRegistryUrl`/`schemaRegistryUsername`/`schemaRegistryPassword`、
 `clientId`、`readOnly`、`allowDelete`（camelCase，与连接表单字段对齐）。
+stdio 内联不支持的字段（需工作台保存连接）：ZooKeeper 源、Kerberos、
+OAUTHBEARER/MSK IAM、AWS Glue SR，以及 0.1.59 / 0.1.61 新增的 Kafka
+Connect（`connect_*`）、ksqlDB（`ksqldb_*`）、指标（`metrics_*`）与数据
+脱敏（`data_masking`）。
+
+### `kafka_messages_digest` 新增参数（0.1.61）
+
+工具数量仍为 **11 个**；consume 类工具 `kafka_messages_digest` 多了三个
+可选参数，语义与工作台消息面板一致（全文见 [Kafka MCP 参考](MCP.zh-CN.md)）：
+
+| 参数 | 取值 | 什么时候用 |
+| --- | --- | --- |
+| `keySerde` / `valueSerde` | `string`（缺省）、`hex`、`base64`、`int32`、`int64`、`uint32`、`uint64`、`uuid`、`msgpack`、`protobuf-raw`、`avro-embedded`、`consumer-offsets`（大小写不敏感） | 消息不是纯文本时：二进制 key 看 `hex` / `uuid`，MessagePack 用 `msgpack`，无 schema 的 Protobuf 用 `protobuf-raw`，`__consumer_offsets` 用 `consumer-offsets`。`valueSerde` 与 `schema` 不能同给 |
+| `celFilter` | CEL 表达式，须返回 bool | 需要「字段级 + 组合条件」时，如 `record.value.amount > 1000 && has(record.value.flag)`；变量只有 `record`（`key` / `value` 为 JSON 时已解析，`keyAsText` / `valueAsText` 为原文，另有 `headers`、`partition` / `offset` / `timestampMs`） |
+
+- 连接配置了数据脱敏（工作台连接字段 `data_masking`）时，脱敏先于一切过滤
+  生效：digest 的统计、样本与 cursor 翻页都是脱敏后的值，`celFilter` /
+  文本过滤也匹配不到被脱敏的内容。stdio 内联连接不支持脱敏。
+- `celFilter` 求值失败的记录按不匹配处理，且 digest 响应不报告失败数
+  （以实现为准）：结果异常偏少时，先在工作台 CEL 编辑器的测试端点验证
+  表达式。
 
 ## 安全门（务必先读）
 
@@ -89,7 +110,12 @@ stdio 模式下 5 个 UI 类工具（`kafka_ui_*`）照常列出但返回明确
   或经 DBX MCP 桥以工作台模式调用。
 - **produce 超 64 KiB**：报错带实际字节数与限额，大载荷请走工作台。
 - **枚举大小写**：`format`、`panel`、`offsetStrategy`、`matchMode`、`resetTo`
-  大小写不敏感；字符串布尔接受 `true/false/1/0/yes/no/on/off`。
+  大小写不敏感；字符串布尔接受 `true/false/1/0/yes/no/on/off`。0.1.61 的
+  `keySerde` / `valueSerde` 同样大小写不敏感。
+- **digest 用了 `celFilter` 后结果偏少或为 0**：求值报错的记录被当作不匹配
+  且响应不提示——用 `has(record.value.x)` 先判字段存在，或先去掉
+  `celFilter` 对比 `matched`。SerDe 选错（如对 8 字节 value 用 `int32`）
+  表现为 `decodeFailures` 计数 + `decodeNote`。
 
 ## 验证
 

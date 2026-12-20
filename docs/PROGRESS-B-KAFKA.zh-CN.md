@@ -902,3 +902,21 @@ ssh 插件 2026-10-28 完成的新版 MCP 适配（`eca213fd` + `5663f1a5`）同
 全量 `scripts/test.sh`：前端 typecheck、vitest、Go vet/test、UI walkthrough、
 打包及 MCP smoke 均通过；容器/开发集群段按设计 SKIP（MCP 13 PASS / 6 SKIP）。
 > 变更相关的后端单测、MCP smoke 与族级门禁均全绿。
+
+## 0.1.59–0.1.61 后端增量指针（2026-12-20 补登）
+
+本文档 §2 / §6.1 的方法注册清单停在 Phase 2 收口（45 个方法；Phase 3 只扩参数、未加方法）。其后的后端增量：
+
+- **0.1.59**：Kafka Connect 14 个 `kafka/connect/*`（`connect.go`，
+  methods.json 53 → 67）。
+- **0.1.61**：kafbat 对齐 33 个方法（67 → 100）——管理面 19 个
+  （`admin.go` 11 + `acl_extra.go` 5 + `analysis.go` 3）、ksqlDB 5 个
+  （`ksql.go`）、指标 7 个（`metrics.go`）、`kafka/messages/filter/test`
+  （`cel_filter.go`）、`kafka/connect/overview`（`connect_overview.go`）；
+  另有 ConsumeParams 的 `keySerde` / `valueSerde` / `celFilter`
+  （`serde.go` / `cel_filter.go`）与连接级脱敏（`masking.go`）。
+
+方法契约与协议说明见 `docs/PROTOCOL_KAFKA.zh-CN.md` §3.1–§3.5、
+§3.11–§3.15；范围、验证数据、评审遗留（P2 / P3）与 `methods.json` keys
+缺字段明细统一登记在 `docs/PROGRESS-P-KAFKA.zh-CN.md`「0.1.59 / 0.1.60 /
+0.1.61 发版进度补登」，此处不重复。

@@ -105,7 +105,10 @@ id 则走**桥接兜底**（见下节）。
 **stdio 未覆盖的表单字段**（本轮内联不支持，需工作台保存连接）：
 ZooKeeper 源（`connection_source=zk` + `zk_servers`）、Kerberos/GSSAPI
 （`kerberos_*`）、OAUTHBEARER/MSK IAM（`oauth_*`/`msk_*`）、AWS Glue SR
-（`glue_*`）。
+（`glue_*`），以及 0.1.59 / 0.1.61 新增的 JSON 型字段：Kafka Connect
+（`connect_clusters` / `connect_credentials`）、ksqlDB（`ksqldb_servers` /
+`ksqldb_credentials`）、指标（`metrics_config` / `metrics_credentials`）与
+数据脱敏（`data_masking`）。
 
 ### stdio 语义差异
 
@@ -226,12 +229,48 @@ connectionId 时全量列出（调用时仍有策略门拒绝，纵深防御）�
 | `kafka_ui_select` | `partition`、`offset` 必填；`topic?`、`connectionId?` | 消息结果按 partition+offset 定位并打开详情；未命中 → `rejected` + reason |
 | `kafka_ui_state` | `intentId?`、`connectionId?` | 带 intentId 读 intent 结果；不带读最新 UI 快照，且 `connectionId` 给出时附带该连接的 stream 会话状态段（`streams`，设计 §6.3） |
 | `kafka_ui_topics` | `connectionId` 必填 | topic 名清单（硬上限 50，纯定位用；帮 AI 在 digest/ui_search 前选定真实 topic 名） |
-| `kafka_messages_digest` | `connectionId`、`topic` 必填；`offsetStrategy?`（缺省 earliest）、`offsetTime?`、`partitions?[]`、`maxScanRecords?`（缺省 1000，上限 100000）、`filter?`/`keyFilter?`/`valueFilter?`/`headerFilter?`/`matchMode?`/`fieldFilters?`（consume 同名通道）、`decode?`、`decompression?`、`schema?`（SR 挂载，见下）、`fields?[]`（JSON path 投影，schema 解码后生效）、`format?`（digest 缺省 / rows） | **本地读核心**：一次性 Consume（maxScanRecords 语义）+ sidecar 本地聚合 `{matched, scanned, scanTruncated, stats:{perPartition、keys（含 nullKeyCount）、timeHistogram（≤12 桶）、fields[]（distinct/topN ≤10）}, sample[≤5], cursorId}`；`format:"rows"` 出 ≤20 行定位字段行。消息体不离开 sidecar；超 512KB 被截断的 value 在样本中以占位符 + 定位指引出现；扫描为 0 时自动补 topic 存在性校验（不存在的 topic 明确报错 + 引导 `kafka_ui_topics`，与空 topic 区分）。**schema 挂载**（MCP 第二轮）：`schema:{subject?, version?, format?, registry?}` 解码 Confluent wire format 后再做投影（subject 可缺省——按 wire schema id 查 SR；version 缺省=最新）；命中样本带 `schemaId`/`schemaSubject`/`schemaVersion`；逐条解码失败不中断消费，聚合层带 `decodeFailures` 计数 + `decodeNote` 指引（校验 subject/version），样本行带截断至 200 字符的 `decodeError`。**投影零命中提示**：请求了 `fields` 且全部字段 0 命中时带 `fieldsNote`（核对 JSON path 与载荷是否为 JSON——投影跳过非 JSON 载荷）。未配置 SR 的连接带 `schema` 由 kafkaconn 门禁显式报错（参数不静默丢弃） |
+| `kafka_messages_digest` | `connectionId`、`topic` 必填；`offsetStrategy?`（缺省 earliest）、`offsetTime?`、`partitions?[]`、`maxScanRecords?`（缺省 1000，上限 100000）、`filter?`/`keyFilter?`/`valueFilter?`/`headerFilter?`/`matchMode?`/`fieldFilters?`（consume 同名通道）、`keySerde?`/`valueSerde?`（内置 SerDe）、`celFilter?`（CEL 智能过滤，0.1.61，见下节）、`decode?`、`decompression?`、`schema?`（SR 挂载，见下）、`fields?[]`（JSON path 投影，schema 解码后生效）、`format?`（digest 缺省 / rows） | **本地读核心**：一次性 Consume（maxScanRecords 语义）+ sidecar 本地聚合 `{matched, scanned, scanTruncated, stats:{perPartition、keys（含 nullKeyCount）、timeHistogram（≤12 桶）、fields[]（distinct/topN ≤10）}, sample[≤5], cursorId}`；`format:"rows"` 出 ≤20 行定位字段行。消息体不离开 sidecar；超 512KB 被截断的 value 在样本中以占位符 + 定位指引出现；扫描为 0 时自动补 topic 存在性校验（不存在的 topic 明确报错 + 引导 `kafka_ui_topics`，与空 topic 区分）。**schema 挂载**（MCP 第二轮）：`schema:{subject?, version?, format?, registry?}` 解码 Confluent wire format 后再做投影（subject 可缺省——按 wire schema id 查 SR；version 缺省=最新）；命中样本带 `schemaId`/`schemaSubject`/`schemaVersion`；逐条解码失败不中断消费，聚合层带 `decodeFailures` 计数 + `decodeNote` 指引（校验 subject/version），样本行带截断至 200 字符的 `decodeError`。**投影零命中提示**：请求了 `fields` 且全部字段 0 命中时带 `fieldsNote`（核对 JSON path 与载荷是否为 JSON——投影跳过非 JSON 载荷）。未配置 SR 的连接带 `schema` 由 kafkaconn 门禁显式报错（参数不静默丢弃） |
 | `kafka_cursor_next` | `cursorId` 必填；`n?`（≤20，缺省 20）、`offset?`（缺省续读） | digest 会话翻页：只取 topic-partition-offset（+ 投影字段）行，条件不重发、远端不重扫。会话 TTL（`cursorTtlSecs` 可调，缺省 600s）、LRU（`maxCursorSessions` 可调，缺省 8）、物化上限 1 万行；过期报错带实际生效 TTL 并建议重发 digest |
 | `kafka_messages_produce` | `connectionId`、`topic` 必填；`key?`/`keyBase64?`、`value?`/`valueBase64?`、`headers?`、`partition?`、`compression?`、`schema?` | 单条小消息**单阶段直执行**（value/valueBase64 合计 ≤64 KiB，超出提示走工作台）；审计 `source:"mcp"`。`headers` 必须是对象（header 名 → 标量值，标量折字符串）；数组/标量形状或嵌套值显式报错，不静默丢 header。`schema` 形状校验与 produce 同源（`schema.subject` 必填，`schema.version` 非法报错） |
 | `kafka_topics_delete` | `connectionId`、`topics[]` 必填；`confirmToken?` | **强制两阶段**，见下节 |
 | `kafka_groups_offsets_reset` | `connectionId`、`group`、`resetTo` 必填；`topics?[]`、`timestampMs?`、`partitionOffsets?`、`confirmToken?` | **强制两阶段**，见下节；预览前按模式预检（earliest/latest/timestamp 必须给 `topics`；timestamp 还须正的 `timestampMs`；partitionOffset 必须给 `partitionOffsets`），参数缺时直接报错、不签发令牌 |
 | `kafka_topics_records_clear` | `connectionId`、`topic` 必填；`confirmToken?` | **强制两阶段**，见下节 |
+
+### `kafka_messages_digest` 的 SerDe / CEL / 脱敏（0.1.61）
+
+digest 复用工作台 consume 的同一条扫描管线（协议文档 §4），0.1.61 起多
+三个可选参数；**MCP 工具数量不变（仍 11 个）**，没有为管理面板 / ksqlDB /
+指标新增工具：
+
+| 参数 | 取值 | 说明 |
+| --- | --- | --- |
+| `keySerde?` | `string`（缺省）/ `hex` / `base64` / `int32` / `int64` / `uint32` / `uint64` / `uuid` / `msgpack` / `protobuf-raw` / `avro-embedded` / `consumer-offsets` | key 字节的内置 SerDe（与 kafbat 内置 SerDe 同名），大小写不敏感；先于脱敏与过滤生效，`stats.keys` 分组看到的是反序列化后的 key |
+| `valueSerde?` | 同上 | value 字节的内置 SerDe，在 `decode` / `decompression` 之后应用；**与 `schema` 互斥**（同给报错）。逐条解码失败计入 `decodeFailures`，样本行带 `decodeError` |
+| `celFilter?` | CEL 表达式字符串 | kafbat 兼容的 CEL 智能过滤器：脚本只见一个变量 `record`（`partition` / `offset` / `timestampMs`；`keyAsText` / `valueAsText`；`key` / `value`——文本是 JSON 时已解析，整数保持 int；`headers`），须返回 bool；≤8 KiB，单条求值成本上限 1,000,000；在文本 / 字段过滤**之后**对解码后的 value 求值 |
+
+- **与连接级 `data_masking` 的关系**：脱敏是连接配置
+  （`data_masking`，工作台连接字段），不是工具参数。规则在任何过滤之前
+  生效——digest 的 `stats`（含 `fields` 投影）、`sample`、`rows` 与
+  `kafka_cursor_next` 翻页拿到的都是脱敏后的值；`celFilter` /
+  `fieldFilters` / 文本过滤同样匹配不到被脱敏的内容。stdio 内联连接不支持
+  配置脱敏（见上文「未覆盖的表单字段」）。
+- **示例**：
+
+  ```json
+  {"connectionId":"c1","topic":"orders","valueSerde":"protobuf-raw",
+   "celFilter":"has(record.value.status) && record.value.status == \"FAILED\"",
+   "maxScanRecords":5000}
+  ```
+
+  排障 `__consumer_offsets`：`"keySerde":"consumer-offsets"` +
+  `"valueSerde":"consumer-offsets"` 把提交记录 / 组元数据解码成 JSON，再
+  用 `fields` 做投影聚合。
+- **响应可见性（以实现为准）**：`celFilter` 求值失败的记录按不匹配处理。
+  工作台 consume / export / stream 响应带 `filterErrors` 计数，但 **digest
+  响应既不带 `filterErrors` 也不带 `masked` 标记**——脚本写错导致的「求值
+  异常全部落空」在 digest 侧只表现为 `matched:0`，没有专门提示。拿不准的
+  表达式先在工作台 CEL 编辑器的测试端点
+  （`kafka/messages/filter/test`，离线求值）里验证。
 
 ### 容错语义（LLM 常见输入变体）
 
@@ -253,6 +292,8 @@ server.go 各参数通道），由 Go 单测与 smoke K5/K7/K8/K10/K11/K12 覆�
   `offsetStrategy:"EARLIEST"` 正常消费）；`ui_focus` 的 panel、
   `groups_offsets_reset` 的 resetTo+配套参数在 sidecar 侧提前校验，给出
   列出合法值的错误（不等前端 rejected / stdio pending / 二阶段执行才失败）。
+  0.1.61 的 `keySerde` / `valueSerde` 同样大小写不敏感（`HEX` → `hex`），
+  非法值报错并列出全部合法取值；`valueSerde` 与 `schema` 同给报错。
 - **缺参枚举（2026-09-14 第七轮，对齐 ssh §3.9）**：`required` 参数缺失
   （键不存在或显式 `null`）时**一次枚举全部缺口**，按 schema `required`
   声明顺序：`Missing required parameters: connectionId, topic`（digest/

@@ -1831,3 +1831,188 @@ MCP 专项收口轮：第七轮代码之后对在跑 dev 集群（127.0.0.1:9092
 （run 36759140545：5 平台 candidate 全部 success，前端去重生效；容器
 集成 K1-K19 通过）。主仓 build-candidates 的 kafka 5 平台矩阵同批
 全绿（run 36799950921 部分窗口）。
+
+## 0.1.59 / 0.1.60 / 0.1.61 发版进度补登（2026-12-20）
+
+> 本文档自 2026-10-01 起未随发版更新，0.1.59–0.1.61 三版的功能与验证数据
+> 此前只留在 release 说明与 HANDOFF 里，违反「完成定义四件套」里的清单
+> 更新要求。本节按版本补登；数据来源：GitHub release 说明、`git log`、
+> Release CI run 与上一轮只读分诊实测。
+> 0.1.61 新增方法的协议文档此前同样缺席，已在同日补齐（见本节末）。
+
+### 0.1.59（2026-11-22 beta / 11-23 正式，功能版；tag kafka-v0.1.59 = ed42831）
+
+- **Kafka Connect 原生管理面板（PR #86）**：在既有 Kafka 连接内管理
+  Connect——多 worker 集群发现、连接器配置校验 / 创建 / 更新、任务巡检与
+  失败隔离、受控生命周期操作（pause / resume、connector / task 各模式
+  重启、stop、offset reset、delete）、topic / 消费组关联导航。安全边界：
+  只读连接拦截全部写操作；删除与 offset 重置额外要求 allow_delete + 精确
+  名称确认；PASSWORD 元数据与敏感键脱敏；上游错误体与 trace 出 sidecar
+  前脱敏；凭据仅存宿主 Secret Store。
+- **协议与表单**：新增 14 个 `kafka/connect/*` 方法（`methods.json`
+  53 → 67）；连接表单新增 `connect_clusters`（config）与
+  `connect_credentials`（secret）。
+- **TLS 证书支持服务器侧文件路径**：CA / 客户端证书与私钥可填 PEM 内容或
+  DBX 服务器上的绝对路径（限普通文件 ≤1 MiB；私钥经 Secret Store）。
+- **七语**：Connect 面板文案七语全量；TLS 字段描述七语恢复本地化。
+- **CI**：Connect 验收（C1–C7，no skips）进入 CI 与 release 冒烟流程。
+- 依赖：aws-sdk-go-v2/config 1.33.16、credentials 1.20.16；happy-dom 21.0.4、
+  @vitejs/plugin-vue 6.0.10。
+- 验证（release 说明口径）：完整 `scripts/test.sh` 通过；smoke_connect C1–C7
+  本地与 CI 全过；前端 417 测试；release CI 五平台打包两次全绿。
+
+### 0.1.60（2026-12-12，依赖例行升级；tag kafka-v0.1.60 = 003b99f）
+
+- 仅依赖升级，功能与协议无变更：`@lucide/vue` 1.48.0 → 1.87.0（#98）、
+  `@codemirror/commands` 6.11.1 → 6.11.2（#97）、franz-go `kmsg` 1.15.1 →
+  1.15.3（#96）、`sasl/kerberos` 1.1.0 → 1.1.1（#95）；`go.mod` / `go.sum`
+  重新 tidy，`golang.org/x/net` 保持 v0.63.0。
+- 验证（release 说明口径）：前端 46 files / 417 tests、typecheck、build 通过；
+  `go vet` 与全包 `go test` 通过；MCP stdio smoke 13 PASS / 6 SKIP；`.dbxp`
+  打包成功。
+
+### 0.1.61（预发版 kafka-v0.1.61-beta.1 = 3a24894，2026-12-19；正式版待发）
+
+**范围**：kafbat / kafka-ui 功能对齐，#99–#104。dependabot #99–#102 rebase
+merge；#103 关闭未合并——fork 分支在 dependabot 合并后冲突且维护者无推送
+权限，其 11 个 feature commit 经 #104 rebase 到最新 main 后**全部落地**，
+#103 随之关闭；#104 另含评审 P1 修复（Connect 全集群视图的连接器行键由
+`row.name` 改为 `cluster/name` 消歧）。
+
+- **管理面板**（`backend/internal/kafkaconn/admin.go`、`acl_extra.go`、
+  `analysis.go`）：集群统计、topic 克隆 / 重建 / 副本数变更 / 活跃生产者 /
+  关联消费组 / 全量分析、消费组 lag 与 offset 删除、broker 动态配置与日志
+  目录、ACL 模板与 CSV 导出 / 同步、client quota。
+- **消息面板**：内置 key/value SerDes（12 种，`serde.go`）、连接级数据脱敏
+  （`data_masking`，`masking.go`）、CEL 智能过滤与测试端点
+  （`cel_filter.go`）。
+- **ksqlDB 标签页**（`ksql.go`）：多服务器、语句执行、流 / 表浏览。
+- **指标标签页**（`metrics.go`）：Prometheus exporter 抓取、Prometheus 预置
+  图表、文本导出、Pushgateway 按需推送。
+- **Kafka Connect**：全集群总览（`connect_overview.go`）。
+- **契约**：`shared/contracts/methods.json` 67 → 100（**新增 33 个方法**；
+  分诊用的 `git diff` 清单共 34 个方法名，其中 `kafka/connect/offsets/reset`
+  为 0.1.59 既有方法，仅因契约表尾逗号变更重列）。连接表单新增 5 个可选
+  字段：`data_masking`（config）、`ksqldb_servers`（config）/
+  `ksqldb_credentials`（secret）、`metrics_config`（config）/
+  `metrics_credentials`（secret）。
+- **ConsumeParams / MCP**：`keySerde` / `valueSerde` / `celFilter`；MCP
+  `kafka_messages_digest` 暴露同名参数，工具数量不变（11）。
+- 依赖：x/net 0.63.0 → 0.65.0（#99）、smithy-go 1.28.11 → 1.30.0（#100）、
+  @codemirror/view 6.43.11 → 6.44.3（#101）、@lucide/vue 1.87.0 → 1.90.0
+  （#102）；随 #103 新增 cel.dev/cel-go v0.32.0。
+
+**验证数据**（kafka-v0.1.61-beta.1 = 3a24894）：
+
+| 套件 | 结果 |
+| --- | --- |
+| Go 单测 | 顶层 479 PASS（另 214 子测试）/ 0 FAIL；`go vet` 通过 |
+| 前端 | 443 tests / typecheck / build 通过 |
+| Release CI（run 50458929916） | 全 success：validate → 容器冒烟 → 前端 → 5 平台 → publish |
+| 容器冒烟 S1–S20 | `total=20 PASS=15 FAIL=0 SKIP=5` |
+| MCP 冒烟 | 19 PASS |
+| Connect 验收 C1–C7 + C5b | 全 PASS |
+| 七语 | 无缺失（i18n 879 key，本版新增 249） |
+| `go mod verify` | 全部通过 |
+
+- smoke（新增 34 方法，2026-12-20 补测）：`scripts/smoke_test.py` 新增 S21–S31 共 11 个场景
+  （cluster/stats、brokers/logdirs；topics/groups、groups/lag、producers/list、quotas/list、
+  offsets/delete；analysis start/status/cancel；filter/test；策略门禁；clone / replication/update /
+  recreate；config/alter、quotas/upsert、logdirs/move；ksql ×5 与 metrics ×7 走本地 mock HTTP；
+  ACL 模板 dry-run 与落地、CSV 导出 / 同步），`smoke_connect.py` 新增 C5c 并扩展 C6
+  （`connect/overview`、`connect/offsets/reset`）。测试集群 broker 加 `StandardAuthorizer`
+  （匿名 super user），S6 / S20 由 SKIP 转 PASS。CI 方式全量 3 轮均
+  `total=31 PASS=27 SKIP=4 FAIL=0`，MCP 19 PASS，Connect 9 PASS；S21–S31 单独复跑 11 轮全过。
+  未覆盖子路径：跨目录迁移与真实 RF 变更（单 broker、单 log dir）、quota 的 client-id / ip
+  维度、producer / streams 模板落地、ksql / metrics 的 basic / bearer 鉴权与代理路由。
+
+**补测发现的缺陷（2026-12-20，均未修；0.1.61 正式版暂缓，修复随 0.1.61-beta.2 发布）**：
+
+1. **`topics/recreate` 后同一连接上消费该 topic 稳定返回空**（`backend/internal/kafkaconn/admin.go:388-438`、
+   `consume_pool.go:117`）：复现为建 topic → 生产 3 条 → 消费一次 → `topics/recreate` → 再生产
+   2 条 → 同连接 `messages/consume` 恒 `matched=0, scanned=0, timedOut=true`（group 模式、重连
+   同连接 id 均复现）；此时 `topics/offsets/list` 正确显示 2 条，换连接 id 或重启 sidecar 即可
+   读到。推测是共享 client / 消费池缓存的旧 topic ID 未失效（全仓无 `PurgeTopicFromCache`
+   调用），失效点未逐行定位。S26 暂不在重建前消费 `src`，修复后加回即回归用例。
+2. **recreate 后约 5 s 内 `topics/describe` / `topics/offsets/list` 间歇报
+   `UNKNOWN_TOPIC_OR_PARTITION`**（3 次复现 1 次）。
+3. **ksql `TERMINATE QUERY <id>;` 的确认对象算成字面量 `"QUERY"`**（`ksql.go:188-205`）：传
+   `confirmTarget=<id>` 被拒，传 `"QUERY"` 才执行。
+4. confirm 不匹配的审计口径不一致：ksql（`ksql.go:702`）、Connect（`connect.go:545`）记
+   `error`，`topics/recreate` / `topics/delete`（`admin.go:397-399`）记 `denied`；返回码是
+   `-32602` 而非 blocked。
+5. **未装 authorizer 的集群上 `acls/template/create` 仍返回 `applied=true`**（`acl_extra.go:179`；
+   redpanda 无 authorizer 实测 `errors=[]`、审计记 ok，实际无 ACL）。
+6. 无 key 生产写入零长 key（`messages.go:300`）：`consume` 显示 key 为 null，`topics/analysis`
+   计入非 null key。
+7. 门禁顺序不一致：`acls/csv/sync` 先查现状再判门禁（`acl_extra.go:388`）；`quotas/upsert` 先
+   门禁再校验参数（`:512`）；`acls/template/create` 相反。
+8. 既有测试问题：S3 在全新集群恒 SKIP（`__consumer_offsets` 未建）；`smoke_mcp.py` 每轮在系统
+   临时目录留下 11 个 `dbx-kafka-mcp-*` 目录。
+
+**已知限制与后续事项**：
+
+- **评审遗留 P2（未修，排入后续版本）**：
+  1. topic analysis 无并发上限（同连接同 topic 只跑一个，但不同 topic 的在途
+     任务总数不受限）；
+  2. ACL CSV 导出未做公式注入中和——后端 `ACLsToCSV`
+     （`backend/internal/kafkaconn/acl_extra.go`）与前端 `toCsv`
+     （`frontend/src/lib/adminFormat.ts`）均未处理以 `=` / `+` / `-` / `@`
+     开头的单元格（旧的消息导出有 `neutralizeFormula`，
+     `frontend/src/lib/messageExport.ts`）；
+  3. 契约 `shared/contracts/methods.json` 的 `keys` 缺字段（明细见下）。
+- **评审 P3（标注无需处理）**：脱敏不覆盖 headers；ksqlDB PRINT 超过
+  1 MiB 的单行被静默丢弃；Go 正则（RE2）不兼容 kafbat 的 Java lookahead；
+  `frontend/src/lib/api.ts` 一处注释错位（L689：`messagesConsumeCancel` 的
+  文档注释被后插入的 `messagesFilterTest` 隔开）。
+- **待维护者判断**：kafbat 为 Apache-2.0、本插件为 MIT，仓库无 NOTICE /
+  第三方声明；本轮实现未复制 kafbat 源码（REST 适配为 Go 重写），但
+  `KAFBAT_PARITY.en.md` 要求「保留任何复用 kafbat 组件的 MIT 与
+  Apache-2.0 声明」——是否需要补充归属声明请维护者裁决。
+- **路线图 Pending（非回归）**：见 `docs/KAFBAT_PARITY.en.md`——Protobuf
+  文件 SerDe、MM2 内部 SerDe、自定义 Java SerDe、JMX 指标、云托管认证、
+  Schema Registry 其余认证 / references、审计历史等；中文汇总见
+  `docs/COMPARISON.zh-CN.md`「kafbat UI 对标清单」。
+
+**`methods.json` keys 缺字段明细**（本轮文档核对发现；契约文件不在本次
+改动范围，只报告未修）：
+
+- `kafka/metrics/broker`：缺 `segmentSize`、`segmentCount`、`bytesInPerSec`、
+  `bytesOutPerSec`、`error`；
+- `kafka/metrics/graphs/data`：只列 `status`，实际返回 Prometheus 原始响应
+  （成功时另有 `data`，出错时还有 `error` / `errorType`）；
+- `kafka/messages/filter/test`：缺 `error`；
+- `kafka/messages/consume`、`kafka/messages/export`：缺 `filterErrors`、
+  `masked`；
+- `contract_methods_test.go` 只对 verifiable 方法断言响应键 ⊆ `keys`，以上
+  方法均 `verifiable:false`，缺口不会被测试拦住。
+
+**其他观察**（如实登记，供后续版本参考）：
+
+- `kafka/messages/filter/test` 注释写「不需要连接」，但通用 `decodeParams`
+  仍要求 `connectionId` 非空（缺失 → -32602）；
+- `kafka/metrics/push` 不过 read_only 门禁（不写 Kafka，落审计）；
+- MCP digest 响应不带 `filterErrors` / `masked`，CEL 求值失败在 digest 侧
+  只表现为 `matched` 偏少；
+- 预置图查询引用 `kafka_topic_partition_current_offset`，而推断指标导出的
+  同位指标名为 `kafka_topic_partition_next_offset`（是否与 kafbat 一致未
+  核实）；
+- consume 参数互斥与非法 serde 名在实现里走 `-32000`（`errf`），协议文档
+  §4 旧口径写的是 `-32602`；本轮在 §4 标注「以实现为准」，未改旧表述。
+
+**文档合规补齐（2026-12-20，仅改文档，留在工作树待主协调 agent 审核）**：
+
+- `docs/PROTOCOL_KAFKA.zh-CN.md`：34 个方法名全部落点（33 个新增 +
+  `connect/offsets/reset` 重列）——参数 / 返回 / 错误 / 门禁 / 审计；新增
+  §3.11 cluster、§3.12 quotas、§3.13 ksql、§3.14 metrics、§3.15 connect；
+  §4 补 `keySerde` / `valueSerde` / `celFilter`、`data_masking` 与处理顺序；
+  §5 补「转换后值」说明；§7 补门禁矩阵；§8 登记契约同步约定与 smoke 口径；
+  §9 补 7 个连接字段并新增 §9.4。
+- `docs/MCP.zh-CN.md`、`docs/MCP_USAGE.zh-CN.md`、`docs/MCP_USAGE.en.md`：
+  digest 的 `keySerde` / `valueSerde` / `celFilter`、与 `data_masking` 的
+  关系、stdio 未覆盖字段；工具数仍为 11，与 `internal/mcp/tools.go` 一致。
+- `README.md` / `README.en.md`：十三个面板（补 Kafka Connect、ksqlDB、
+  指标、管理）、SerDes / CEL / 脱敏要点、链接 `docs/KAFBAT_PARITY.en.md`。
+- `docs/COMPARISON.zh-CN.md` / `docs/COMPARISON.en.md`：新增「kafbat UI
+  对标清单」。
+- `docs/PROGRESS-B-KAFKA.zh-CN.md`：追加指向本节的后端增量指针。

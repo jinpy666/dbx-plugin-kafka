@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke test for the dbx-plugin-kafka sidecar (scenarios S1-S19).
+"""Smoke test for the dbx-plugin-kafka sidecar (scenarios S1-S31).
 
 Covers the IMPL_PLAN_DBX_KAFKA §8 table over a live KRaft container
 (docker-compose.kafka-test.yml, apache/kafka, PLAINTEXT 127.0.0.1:9092):
@@ -62,12 +62,52 @@ Covers the IMPL_PLAN_DBX_KAFKA §8 table over a live KRaft container
         id -> idempotent success:false) -> the original request returns
         cancelled=true (never also timedOut) with the partial counters.
 
+S21-S31 cover the 0.1.61 sidecar methods (Kafbat parity admin, ksqlDB,
+metrics, ACL helpers) that shipped without a single smoke case:
+    S21 cluster/stats + brokers/logdirs (read-only, live): Metadata aggregates
+        reconciled against brokers/list + topics/list(includeInternal); log dir
+        row shape/order/brokerIds filter.
+    S22 topics/groups + groups/lag + producers/list + quotas/list (read-only,
+        live): a committed group shows up under its topic, lag follows new
+        records; groups/offsets/delete happy path (confirmGroup gate -> rows ->
+        hasCommitted=false).
+    S23 topics/analysis start/status/cancel (read-only connection): a scratch
+        topic converges to exact message/size stats; start then immediate
+        cancel on a 45 MiB topic lands on state=canceled.
+    S24 messages/filter/test: CEL hits/misses, JSON path, headers and
+        partition metadata; compile/type/eval errors, oversized and empty
+        scripts land in result.error (never an RPC error).
+    S25 policy gates: a read-only connection gets -32000 blocked on every
+        admin write method, each one audited as denied and without side
+        effects; allow_delete=false blocks recreate and offsets/delete.
+    S26 writable happy path: topics/clone (spec + dynamic config copied,
+        overrides, validation), topics/replication/update validation,
+        topics/recreate (confirmTopic gate, data wiped, config kept).
+    S27 writable happy path: brokers/config/alter set/delete (broker scope +
+        cluster default), quotas/upsert full-set semantics then removal,
+        brokers/logdirs/move (same-dir no-op + LOG_DIR_NOT_FOUND).
+    S28 ksql (in-process loopback mock of the ksqlDB REST API): servers/list,
+        info, streams/tables list, execute (statement / query / PRINT / stall
+        cut at timeout), URL validation, redirects never followed, write gate
+        and DROP/TERMINATE allow_delete + confirmTarget.
+    S29 metrics (in-process loopback mock of a Prometheus exporter, Prometheus
+        and a Pushgateway): settings/cluster/broker/export/push/graphs, URL
+        validation, redirects never followed, degraded endpoints.
+    S30 acls/template/create dry-run: consumer/producer/streams template
+        expansion (no broker round-trip, so it also runs read-only).
+    S31 ACL apply + acls/csv/export + acls/csv/sync (docker-compose.kafka-test.yml
+        runs the main broker with an ACL authorizer; a cluster without one
+        -> SKIP, same probe as S20).
+
 SKIP semantics (M0 §5.2):
   * a method not registered / not implemented yet  -> SKIP (backend under
     parallel development), never FAIL;
   * no Kafka container reachable                   -> whole suite SKIP;
   * SR (redpanda 19081) unreachable                -> S11/S14 SKIP only;
   * SASL (29092) / TLS (30092) broker unreachable   -> S16 / S17 SKIP only;
+  * no ACL authorizer on the cluster                -> S20 / S31 SKIP only
+        (and S25 reports the acls/csv/sync gate as not exercised in its
+        PASS detail: that gate sits behind the DescribeACLs diff);
   * set KAFKA_TEST_REQUIRE=1 to turn env SKIPs into FAILs (CI).
 
 Usage:
@@ -89,6 +129,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -177,10 +219,19 @@ class ScenarioResult:
 
 RESULTS: list[ScenarioResult] = []
 
+# 场景内标注「该项因测试集群缺少能力而未验」（如无 ACL authorizer 时的
+# acls/csv/sync 写门禁）：PASS 的统计口径不变，detail 带出说明。
+PARTIAL_NOTES: dict[str, list[str]] = {}
+
+
+def partial(no: str, note: str) -> None:
+    PARTIAL_NOTES.setdefault(no, []).append(note)
+
 
 def scenario(no: str, name: str):
     def decorate(fn):
         def run(*args, **kwargs):
+            PARTIAL_NOTES.pop(no, None)
             try:
                 fn(*args, **kwargs)
             except SkipScenario as cause:
@@ -193,7 +244,8 @@ def scenario(no: str, name: str):
             except Exception as cause:  # unexpected crash counts as FAIL
                 RESULTS.append(ScenarioResult(no, name, "FAIL", f"unexpected: {cause}"))
             else:
-                RESULTS.append(ScenarioResult(no, name, "PASS"))
+                notes = PARTIAL_NOTES.pop(no, None)
+                RESULTS.append(ScenarioResult(no, name, "PASS", "; ".join(notes) if notes else ""))
         return run
     return decorate
 
@@ -254,7 +306,8 @@ def connect(client: SidecarClient, connection: dict, runtime_extra: dict | None 
 
 
 def produce(client: SidecarClient, topic: str, key: str | None = None, value: str = "",
-            headers: dict | None = None, schema: dict | None = None) -> dict:
+            headers: dict | None = None, schema: dict | None = None,
+            count: int | None = None) -> dict:
     params: dict = {"topic": topic, "value": value}
     if key is not None:
         params["key"] = key
@@ -262,6 +315,9 @@ def produce(client: SidecarClient, topic: str, key: str | None = None, value: st
         params["headers"] = headers
     if schema:
         params["schema"] = schema
+    if count:
+        # 批量条数（<=1000）：同一条 value 重复生产，带 key 时整批落同一分区。
+        params["count"] = count
     return data_of(domain(client, "kafka/messages/produce", params))
 
 
@@ -274,6 +330,154 @@ def consume(client: SidecarClient, **params) -> dict:
 def topic_names(client: SidecarClient, **params) -> list[str]:
     result = data_of(domain(client, "kafka/topics/list", params))
     return [t.get("name") for t in result.get("topics", [])]
+
+
+# -- S21+ helpers (0.1.61 methods) ----------------------------------------------
+
+# 无害的 broker 动态配置探针：默认值就是 604800000，set 成同值不改变集群行为。
+BROKER_CONFIG_PROBE = "log.retention.ms"
+BROKER_CONFIG_PROBE_VALUE = "604800000"
+# S20 同款判别：错误里带这些标记说明测试集群没有 ACL authorizer。
+NO_AUTHORIZER_MARKERS = ("acl", "authoriz", "authoris", "security", "unsupported", "not enabled")
+# kafbat 兼容 CSV 表头（与 sidecar acl_extra.go 的 ACLCSVHeader 一致）。
+ACL_CSV_HEADER = "Principal,ResourceType,PatternType,ResourceName,Operation,PermissionType,Host"
+
+
+def wait_until(probe, description: str, timeout: float = 15.0, interval: float = 0.1,
+               detail=None):
+    """Poll probe() until it returns a truthy value and return it (bounded).
+
+    Broker-side propagation is asynchronous: metadata after create/delete/
+    recreate, dynamic config and quota alters and committed group offsets can
+    legitimately read back as the *previous* state for a few milliseconds. A
+    smoke assertion therefore waits for the converged value instead of reading
+    once. `detail` (optional) describes the last observed state on timeout.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        value = probe()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            seen = f" (last: {detail()})" if detail else ""
+            raise AssertionError(f"{description} did not converge within {timeout:g}s{seen}")
+        time.sleep(interval)
+
+
+def expect_coded(fn, code: int, markers: tuple[str, ...], label: str) -> SidecarError:
+    """Run fn expecting a SidecarError with exactly `code`.
+
+    The code is asserted before the markers: a broker-side refusal that merely
+    carries one of the marker words (e.g. SECURITY_DISABLED) must not pass for
+    a policy gate, and vice versa.
+    """
+    try:
+        fn()
+    except SidecarError as cause:
+        if cause.code != code:
+            raise AssertionError(f"expected {label} error {code}, got {cause.code}: {cause}") from cause
+        lowered = str(cause).lower()
+        if markers and not any(marker in lowered for marker in markers):
+            raise AssertionError(f"error message mismatch: {cause}") from cause
+        return cause
+    raise AssertionError(f"expected a {label} error but the call succeeded")
+
+
+def expect_blocked(fn, markers: tuple[str, ...]) -> SidecarError:
+    """Policy gate: business error -32000 carrying one of the marker substrings."""
+    return expect_coded(fn, -32000, markers, "policy-blocked")
+
+
+def expect_param_error(fn, markers: tuple[str, ...] = ()) -> SidecarError:
+    """Parameter/validation error -32602 (the contract's frozen semantics)."""
+    return expect_coded(fn, -32602, markers, "param")
+
+
+def expect_business_error(fn, markers: tuple[str, ...] = ()) -> SidecarError:
+    """Broker-side failure surfaced as -32000 (a controlled error, not a crash)."""
+    return expect_coded(fn, -32000, markers, "business")
+
+
+def is_no_authorizer(cause: BaseException) -> bool:
+    lowered = str(cause).lower()
+    return any(marker in lowered for marker in NO_AUTHORIZER_MARKERS)
+
+
+def audits_since(client: SidecarClient, mark: int, action: str) -> list[dict]:
+    """kafka/audit payloads for `action` emitted after event index `mark`.
+
+    The sidecar emits the audit notification before writing the response of the
+    audited call, so the event is already stashed once that response arrives.
+    """
+    return [event.get("params", {}) for event in client.events[mark:]
+            if event.get("method") == "kafka/audit" and event.get("params", {}).get("action") == action]
+
+
+def require_audit(client: SidecarClient, mark: int, action: str, result: str) -> None:
+    rows = audits_since(client, mark, action)
+    if not rows or rows[-1].get("result") != result:
+        raise AssertionError(f"kafka/audit {action} expected result={result}: {rows}")
+
+
+def broker_ids(client: SidecarClient) -> list:
+    return [b.get("nodeId") for b in data_of(domain(client, "kafka/brokers/list", {})).get("brokers", [])]
+
+
+def create_topic(client: SidecarClient, topic: str, partitions: int = 1, config: dict | None = None) -> None:
+    params: dict = {"topics": [topic], "partitions": partitions, "replicationFactor": 1}
+    if config:
+        params["config"] = config
+    result = data_of(domain(client, "kafka/topics/create", params))
+    if not result.get("results") or result["results"][0].get("ok") is not True:
+        raise AssertionError(f"topics/create failed: {result}")
+    wait_until(lambda: topic in topic_names(client, includeInternal=True) or None,
+               f"topic {topic} listed after create", timeout=10)
+
+
+def delete_topic(client: SidecarClient, topic: str) -> None:
+    """Best-effort cleanup; a topic may already be gone or never created."""
+    try:
+        domain(client, "kafka/topics/delete", {"topics": [topic], "confirmTopic": topic})
+    except (SidecarError, AssertionError):
+        pass
+
+
+def topic_partitions(client: SidecarClient, topic: str) -> list:
+    result = data_of(domain(client, "kafka/topics/describe", {"topic": topic}))
+    return result.get("partitions") or []
+
+
+def dynamic_topic_config(client: SidecarClient, topic: str) -> dict:
+    result = data_of(domain(client, "kafka/topics/config/get", {"topic": topic}))
+    return {e.get("name"): e.get("value") for e in result.get("entries", [])
+            if e.get("source") == "DYNAMIC_TOPIC_CONFIG"}
+
+
+def broker_config_entry(client: SidecarClient, broker_id, name: str) -> dict:
+    result = data_of(domain(client, "kafka/brokers/config", {"brokerId": broker_id}))
+    for entry in result.get("entries", []):
+        if entry.get("name") == name:
+            return entry
+    return {}
+
+
+def latest_offsets(client: SidecarClient, topic: str, tolerate_error: bool = False):
+    """partition -> latest offset; None while the broker still answers errors."""
+    result = data_of(domain(client, "kafka/topics/offsets/list", {"topics": [topic], "offsetTime": "latest"}))
+    rows = result.get("rows")
+    if not isinstance(rows, list) or any(row.get("error") for row in rows):
+        if tolerate_error:
+            return None
+        raise AssertionError(f"offsets/list failed for {topic}: {result}")
+    return {row.get("partition"): row.get("offset") for row in rows}
+
+
+def quota_rows(client: SidecarClient) -> dict:
+    result = data_of(domain(client, "kafka/quotas/list", {}))
+    rows = result.get("quotas")
+    if not isinstance(rows, list):
+        raise AssertionError(f"quotas/list did not return a list: {result}")
+    return {row.get("user"): row.get("quotas") for row in rows if row.get("user")}
 
 
 # -- scenarios -----------------------------------------------------------------
@@ -1583,6 +1787,1540 @@ def run_s19(client: SidecarClient) -> None:
         raise AssertionError("cancelled consume must not also be flagged timedOut")
 
 
+# -- S21+：0.1.61 新增 sidecar 方法 ------------------------------------------------
+#
+# 以下场景覆盖本版新增的管理面/ksql/metrics/ACL 方法。写操作一律用一次性
+# scratch 资源（dbx-smoke-*-<RUN>）并在 finally 清理；只读方法在只读连接上
+# 实跑。ksqlDB / Prometheus 没有本地容器，用进程内 loopback mock（与 S18 的
+# 进程内 SOCKS5 同一思路：sidecar 跑在宿主机上，127.0.0.1 直达，不出本机）。
+
+
+class MockHTTP:
+    """In-process loopback stand-in for ksqlDB / Prometheus / Pushgateway endpoints.
+
+    Routes are keyed by (METHOD, path); every request is recorded in
+    .requests as (method, path, query_string, body, headers). A handler returns
+    (status, content_type, body, extra_headers). A bytes body is sent with
+    Content-Length; a generator body is streamed chunk by chunk without
+    Content-Length (the connection close delimits it), which models a ksqlDB
+    push query that never finishes. stall() blocks a generator until close().
+    """
+
+    def __init__(self) -> None:
+        self.routes: dict = {}
+        self.requests: list = []
+        self.port = 0
+        self._lock = threading.Lock()
+        self._release = threading.Event()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args) -> None:  # keep the smoke report clean
+                pass
+
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                split = urllib.parse.urlsplit(self.path)
+                with outer._lock:
+                    outer.requests.append((self.command, split.path, split.query, body, dict(self.headers)))
+                handler = outer.routes.get((self.command, split.path))
+                if handler is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                status, content_type, payload, extra = handler(body, urllib.parse.parse_qs(split.query), self.headers)
+                self.send_response(status)
+                for key, value in (extra or {}).items():
+                    self.send_header(key, value)
+                if content_type:
+                    self.send_header("Content-Type", content_type)
+                if isinstance(payload, bytes):
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.end_headers()
+                try:
+                    for chunk in payload:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except OSError:
+                    pass  # the sidecar cut the stream (maxRows / timeout)
+
+            do_GET = do_POST = do_PUT = _handle
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def route(self, method: str, path: str, handler) -> None:
+        self.routes[(method, path)] = handler
+
+    def seen(self, method: str, path: str) -> list:
+        with self._lock:
+            return [r for r in self.requests if r[0] == method and r[1] == path]
+
+    def stall(self, seconds: float = 3.0) -> None:
+        """Hold a streaming route until close() (bounded, so a lost client cannot hang the run)."""
+        self._release.wait(seconds)
+
+    def close(self) -> None:
+        self._release.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def closed_loopback_port() -> int:
+    """A loopback port that is free right now (bind 0, read it, release it)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@scenario("S21", "cluster/stats + brokers/logdirs vs live cluster")
+def run_s21(client: SidecarClient) -> None:
+    """S21 只读管理面：集群概览与 log dir 用量对本地集群实跑。"""
+    connect(client, make_connection("smoke-ro"))
+    ids = broker_ids(client)
+    if not ids:
+        raise AssertionError("brokers/list returned no broker")
+
+    def reconcile():
+        # 内部 topic（__consumer_offsets 等）由 broker 异步建出，两次快照之间
+        # 可能有毫秒级漂移：带重试对账，漂移窗口过去后计数必须一致。
+        stats = data_of(domain(client, "kafka/cluster/stats", {}))
+        topics = data_of(domain(client, "kafka/topics/list", {"includeInternal": True})).get("topics", [])
+        partitions = sum(t.get("partitionCount", 0) for t in topics)
+        replicas = sum(t.get("partitionCount", 0) * t.get("replicationFactor", 0) for t in topics)
+        consistent = (
+            len(topics) == stats.get("topicCount", -1) + stats.get("internalTopicCount", -1)
+            and partitions == stats.get("partitionCount")
+            and replicas == stats.get("replicaCount")
+        )
+        return stats if consistent else None
+
+    stats = wait_until(reconcile, "cluster/stats vs brokers/topics listing", timeout=5,
+                       detail=lambda: jsonlib.dumps(reconcile() or data_of(domain(client, "kafka/cluster/stats", {}))))
+    for field in ("clusterId", "controller", "brokerCount", "topicCount", "internalTopicCount",
+                  "partitionCount", "onlinePartitionCount", "offlinePartitionCount",
+                  "underReplicatedPartitions", "replicaCount", "inSyncReplicaCount",
+                  "outOfSyncReplicaCount", "brokers"):
+        if field not in stats:
+            raise AssertionError(f"cluster/stats missing {field}: {stats}")
+    if not stats["clusterId"] or stats["controller"] not in ids:
+        raise AssertionError(f"cluster/stats clusterId/controller unexpected: {stats}")
+    if stats["brokerCount"] != len(ids) or len(stats["brokers"]) != len(ids):
+        raise AssertionError(f"cluster/stats broker count mismatch vs brokers/list {ids}: {stats}")
+    if stats["partitionCount"] <= 0 or stats["onlinePartitionCount"] != stats["partitionCount"]:
+        raise AssertionError(f"cluster/stats partition counts unexpected: {stats}")
+    if stats["offlinePartitionCount"] or stats["underReplicatedPartitions"] or stats["outOfSyncReplicaCount"]:
+        raise AssertionError(f"healthy test cluster reported unhealthy partitions: {stats}")
+    if stats["inSyncReplicaCount"] != stats["replicaCount"] or stats["replicaCount"] <= 0:
+        raise AssertionError(f"cluster/stats replica counts unexpected: {stats}")
+    controllers = [b for b in stats["brokers"] if b.get("controller")]
+    if len(controllers) != 1 or controllers[0].get("nodeId") != stats["controller"]:
+        raise AssertionError(f"cluster/stats must flag exactly the controller: {stats['brokers']}")
+    for broker in stats["brokers"]:
+        if broker.get("nodeId") not in ids or not broker.get("host") or "port" not in broker:
+            raise AssertionError(f"cluster/stats broker row incomplete: {broker}")
+    if len(ids) == 1:
+        # 单 broker：全部 leader/副本落在同一节点，skew 为 0
+        broker = stats["brokers"][0]
+        if (broker.get("leaders") != stats["onlinePartitionCount"]
+                or broker.get("replicas") != stats["replicaCount"]
+                or broker.get("outOfSync") or broker.get("leaderSkew") or broker.get("replicaSkew")):
+            raise AssertionError(f"single-broker stats must hold every leader/replica: {stats}")
+
+    def logdirs(**params):
+        return data_of(domain(client, "kafka/brokers/logdirs", params)).get("logDirs")
+
+    dirs = logdirs()
+    if not isinstance(dirs, list) or not dirs:
+        raise AssertionError(f"brokers/logdirs returned no rows: {dirs}")
+    for row in dirs:
+        for field in ("broker", "dir", "size", "totalBytes", "usableBytes", "topics"):
+            if field not in row:
+                raise AssertionError(f"logdirs row missing {field}: {row}")
+        if row["broker"] not in ids or not str(row["dir"]).startswith("/"):
+            raise AssertionError(f"logdirs row broker/dir unexpected: {row}")
+        if not 0 < row["usableBytes"] <= row["totalBytes"]:
+            raise AssertionError(f"logdirs usable/total bytes unexpected: {row}")
+        names = [t.get("topic") for t in row["topics"]]
+        if names != sorted(names) or len(names) != len(set(names)):
+            raise AssertionError(f"logdirs topics not sorted/unique: {names}")
+        if row["size"] != sum(t.get("size", 0) for t in row["topics"]):
+            raise AssertionError(f"logdirs size != sum(topic sizes): {row}")
+        for topic in row["topics"]:
+            partitions = [p.get("partition") for p in topic.get("partitions", [])]
+            if not partitions or partitions != sorted(partitions):
+                raise AssertionError(f"logdirs topic partitions not sorted: {topic}")
+            for part in topic["partitions"]:
+                if "size" not in part or "offsetLag" not in part:
+                    raise AssertionError(f"logdirs partition row incomplete: {part}")
+    keys = [(row["broker"], row["dir"]) for row in dirs]
+    if keys != sorted(keys):
+        raise AssertionError(f"brokers/logdirs rows not sorted by broker/dir: {keys}")
+    seeded = [t for row in dirs for t in row["topics"] if t.get("topic") == TOPIC_EVENTS]
+    if not seeded or sum(len(t.get("partitions", [])) for t in seeded) != 3:
+        raise AssertionError(f"seeded topic {TOPIC_EVENTS} (3 partitions) missing from logdirs: {dirs}")
+
+    # brokerIds 过滤：只回指定 broker；未知 broker -> 业务错
+    controller = stats["controller"]
+    filtered = logdirs(brokerIds=[controller])
+    if not filtered or {row.get("broker") for row in filtered} != {controller}:
+        raise AssertionError(f"brokers/logdirs brokerIds filter ignored: {filtered}")
+    unknown = max(ids) + 1000
+    expect_business_error(lambda: logdirs(brokerIds=[unknown]))
+
+
+@scenario("S22", "groups/lag, producers, quotas, offsets/delete")
+def run_s22(client: SidecarClient) -> None:
+    """S22 消费组 lag 视图与 producer 状态（只读实跑）+ groups/offsets/delete happy path。"""
+    writable = make_connection("smoke-main", read_only=False, allow_delete=True)
+    readonly = make_connection("smoke-ro")
+    connect(client, writable)
+    topic = f"dbx-smoke-lag-{RUN}"
+    group = f"dbx-smoke-grp-{RUN}"
+    create_topic(client, topic, partitions=2)
+    batch = 6
+    key = f"lag-{RUN}"
+    try:
+        produced = produce(client, topic, key=key, value=f"lag-{RUN}-first", count=batch)
+        consumed = consume(client, topic=topic, groupId=group, commit=True)
+        if consumed.get("matched") != batch:
+            raise AssertionError(f"commit consume saw {consumed.get('matched')} of {batch} records")
+
+        def committed():
+            return data_of(domain(client, "kafka/groups/offsets/list", {"group": group}))
+
+        wait_until(lambda: committed().get("hasCommitted") or None, "group offsets committed")
+        connect(client, readonly)
+        ids = broker_ids(client)
+
+        # 活跃 producer 状态（KIP-664）：幂等 producer 的 PID/sequence 在 broker 可查
+        producers = data_of(domain(client, "kafka/topics/producers/list", {"topic": topic}))
+        rows, errors = producers.get("producers"), producers.get("errors")
+        if not isinstance(rows, list) or not isinstance(errors, list) or errors:
+            raise AssertionError(f"producers/list shape unexpected: {producers}")
+        hits = [r for r in rows if r.get("partition") == produced.get("partition")]
+        if len(hits) != 1:
+            raise AssertionError(f"no producer state on partition {produced.get('partition')}: {producers}")
+        row = hits[0]
+        for field in ("partition", "leader", "producerId", "producerEpoch", "lastSequence",
+                      "lastTimestamp", "coordinatorEpoch", "currentTxnStartOffset"):
+            if field not in row:
+                raise AssertionError(f"producer row missing {field}: {row}")
+        if (row["leader"] not in ids or row["producerId"] < 0 or row["producerEpoch"] < 0
+                or row["lastSequence"] != batch - 1 or row["lastTimestamp"] <= 0):
+            raise AssertionError(f"producer state does not reflect the {batch}-record batch: {row}")
+
+        def topic_groups(name=topic):
+            return data_of(domain(client, "kafka/topics/groups", {"topic": name})).get("groups")
+
+        def settled():
+            groups = topic_groups() or []
+            mine = [g for g in groups if g.get("group") == group]
+            return mine[0] if len(mine) == 1 and mine[0].get("members") == 0 else None
+
+        mine = wait_until(settled, "group visible in topics/groups with no live member")
+        for field in ("group", "state", "coordinator", "members", "topics", "lag"):
+            if field not in mine:
+                raise AssertionError(f"topics/groups row missing {field}: {mine}")
+        if mine["topics"] != [topic] or mine["lag"] != 0 or mine["coordinator"] not in ids:
+            raise AssertionError(f"topics/groups row unexpected: {mine}")
+        if any(g.get("group") == group for g in topic_groups(TOPIC_BINARY) or []):
+            raise AssertionError("topics/groups listed the group under a topic it never consumed")
+        expect_param_error(lambda: domain(client, "kafka/topics/groups", {}), ("topic is required",))
+
+        # lag 跟随新记录：再生产 3 条（消费组只订阅本 topic）-> lag==3
+        connect(client, writable)
+        produce(client, topic, key=key, value=f"lag-{RUN}-extra", count=3)
+        connect(client, readonly)
+
+        def lagged(rows):
+            mine = [g for g in rows or [] if g.get("group") == group]
+            return mine[0] if len(mine) == 1 and mine[0].get("lag") == 3 else None
+
+        lag = wait_until(lambda: lagged(topic_groups()), "topics/groups lag == 3 after new records",
+                         detail=lambda: jsonlib.dumps(topic_groups()))
+        if lag["topics"] != [topic]:
+            raise AssertionError(f"topics/groups topics unexpected: {lag}")
+        lag = wait_until(lambda: lagged(data_of(domain(client, "kafka/groups/lag", {})).get("groups")),
+                         "groups/lag lag == 3 after new records")
+        if lag["topics"] != [topic] or lag["coordinator"] not in ids:
+            raise AssertionError(f"groups/lag row unexpected: {lag}")
+        quota_rows(client)  # 只读连接上的 quotas/list：形状即可（可能为空）
+
+        # groups/offsets/delete happy path：confirmGroup 门禁 -> 删除 -> hasCommitted=false
+        connect(client, writable)
+        before = committed()
+        if not before.get("hasCommitted"):
+            raise AssertionError(f"group offsets vanished before the delete: {before}")
+        expect_param_error(lambda: domain(client, "kafka/groups/offsets/delete", {"group": group, "topic": topic}),
+                           ("confirmgroup",))
+        expect_param_error(lambda: domain(client, "kafka/groups/offsets/delete",
+                                          {"group": group, "topic": topic, "confirmGroup": f"not-{group}"}),
+                           ("confirmgroup",))
+        if committed().get("rows") != before.get("rows"):
+            raise AssertionError("committed offsets changed after a rejected delete")
+        mark = len(client.events)
+        deleted = data_of(domain(client, "kafka/groups/offsets/delete",
+                                  {"group": group, "topic": topic, "confirmGroup": group}))
+        rows = deleted.get("rows")
+        if (not isinstance(rows, list) or not rows
+                or [r.get("partition") for r in rows] != sorted(r.get("partition") for r in rows)
+                or not all(r.get("ok") is True for r in rows)):
+            raise AssertionError(f"groups/offsets/delete rows unexpected: {deleted}")
+        require_audit(client, mark, "groups-offsets-delete", "ok")
+        wait_until(lambda: committed().get("hasCommitted") is False or None, "group offsets removed")
+        wait_until(lambda: not lagged(topic_groups()), "group gone from topics/groups after offsets/delete")
+        expect_business_error(lambda: domain(client, "kafka/groups/offsets/delete",
+                                             {"group": f"nope-{RUN}", "topic": topic,
+                                              "confirmGroup": f"nope-{RUN}"}))
+    finally:
+        connect(client, writable)
+        try:
+            domain(client, "kafka/groups/delete", {"group": group, "confirmGroup": group})
+        except (SidecarError, AssertionError):
+            pass
+        delete_topic(client, topic)
+
+
+@scenario("S23", "topics/analysis start/status/cancel converge")
+def run_s23(client: SidecarClient) -> None:
+    """S23 topic 全量分析：收敛出精确统计；start 后立即 cancel 落在 canceled。"""
+    writable = make_connection("smoke-main", read_only=False, allow_delete=True)
+    connect(client, writable)
+    topic = f"dbx-smoke-analysis-{RUN}"
+    bulky = f"dbx-smoke-analysis-big-{RUN}"
+    probe = f"dbx-smoke-analysis-key-{RUN}"
+    create_topic(client, topic, partitions=3)
+    create_topic(client, bulky, partitions=2)
+    create_topic(client, probe, partitions=1)
+    count = 24
+    keys, values, landed = [], [], {}
+    for index in range(count):
+        # 每 3 条有 1 条无 key；其余 4 个不同 key —— 去重数与大小分布可精确预期
+        key = None if index % 3 == 0 else f"key-{index % 4}"
+        value = f"analysis-{RUN}-{index}"
+        keys.append(key)
+        values.append(value)
+        produced = produce(client, topic, key=key, value=value)
+        landed[produced["partition"]] = produced["offset"]
+    produce(client, probe, value="keyless")  # 单条无 key 记录：探针
+    # cancel 要落在扫描完成之前：45 MiB（5 批 x 10 条 x 900 KB）本地约 25ms 扫完
+    bulk_total = 0
+    for index in range(5):
+        produce(client, bulky, key=f"bulk-{index % 2}", value="x" * 900_000, count=10)
+        bulk_total += 10
+    try:
+        connect(client, make_connection("smoke-ro"))  # 分析是只读操作，换只读连接跑
+
+        def status(name):
+            return data_of(domain(client, "kafka/topics/analysis/status", {"topic": name}))
+
+        def finished(name, state):
+            snapshot = status(name)
+            return snapshot if snapshot.get("state") == state else None
+
+        before = status(topic)
+        if before.get("state") != "none" or before.get("topic") != topic:
+            raise AssertionError(f"analysis/status before start must be none: {before}")
+        # 插件的 produce 对「无 key」写零长 key 还是 null key，决定 nullKeys /
+        # approxUniqKeys 的预期：单条探针取本次运行的真实语义，不把其中一种钉死。
+        data_of(domain(client, "kafka/topics/analysis/start", {"topic": probe}))
+        keyless = wait_until(lambda: finished(probe, "completed"), "keyless probe analyzed", timeout=30)
+        keyless_is_null = ((keyless.get("result") or {}).get("total") or {}).get("nullKeys") == 1
+        started = data_of(domain(client, "kafka/topics/analysis/start", {"topic": topic}))
+        if (started.get("topic") != topic or started.get("total") != count
+                or started.get("state") not in ("running", "completed")):
+            raise AssertionError(f"analysis/start unexpected: {started}")
+        done = wait_until(lambda: finished(topic, "completed"), "analysis completed", timeout=30,
+                          detail=lambda: jsonlib.dumps(status(topic)))
+        if done.get("scanned") != count or done.get("percent") != 100 or done.get("error"):
+            raise AssertionError(f"analysis did not converge: {done}")
+        if not 0 < done.get("startedAt", 0) <= done.get("finishedAt", 0):
+            raise AssertionError(f"analysis startedAt/finishedAt unexpected: {done}")
+        result = done.get("result") or {}
+        total = result.get("total") or {}
+        sized_keys = [k for k in keys if k]
+        keyless_count = count - len(sized_keys)
+        expected = {
+            "totalMessages": count, "minOffset": 0, "maxOffset": max(landed.values()),
+            "nullKeys": keyless_count if keyless_is_null else 0,
+            "nullValues": 0,
+            # 零长 key 是一个独立的 key 值；null key 不参与去重
+            "approxUniqKeys": len(set(sized_keys)) + (0 if keyless_is_null else 1),
+            "approxUniqValues": len(set(values)),
+        }
+        for field in ("totalMessages", "minOffset", "maxOffset", "nullKeys", "nullValues"):
+            if total.get(field) != expected[field]:
+                raise AssertionError(f"analysis total.{field}={total.get(field)}, want {expected[field]}: {total}")
+        # 去重数是 HyperLogLog 估算（契约误差约 1%）：小样本允许 +-1
+        for field in ("approxUniqKeys", "approxUniqValues"):
+            if abs(total.get(field, -1) - expected[field]) > 1:
+                raise AssertionError(f"analysis total.{field}={total.get(field)}, want ~{expected[field]}: {total}")
+        key_bytes = [len(k.encode()) for k in sized_keys] + ([] if keyless_is_null else [0] * keyless_count)
+        value_bytes = [len(v.encode()) for v in values]
+        for stats, sizes in ((total.get("keySize") or {}, key_bytes), (total.get("valueSize") or {}, value_bytes)):
+            if (stats.get("samples") != len(sizes) or stats.get("sum") != sum(sizes)
+                    or stats.get("min") != min(sizes) or stats.get("max") != max(sizes)):
+                raise AssertionError(f"analysis size stats do not match the produced bytes: {stats} vs {sizes}")
+            for field in ("avg", "p50", "p75", "p95", "p99", "p999"):
+                if not min(sizes) <= stats.get(field, -1) <= max(sizes):
+                    raise AssertionError(f"analysis size {field} outside [min,max]: {stats}")
+        if sum(h.get("count", 0) for h in total.get("hourlyCounts", [])) != count:
+            raise AssertionError(f"analysis hourlyCounts do not sum to {count}: {total}")
+        partitions = result.get("partitions") or []
+        if [p.get("partition") for p in partitions] != [0, 1, 2]:
+            raise AssertionError(f"analysis partitions not 0,1,2 sorted: {partitions}")
+        if sum(p.get("totalMessages", 0) for p in partitions) != count:
+            raise AssertionError(f"analysis per-partition totals do not sum to {count}: {partitions}")
+        for part in partitions:
+            if part.get("maxOffset") != landed.get(part["partition"]):
+                raise AssertionError(f"analysis partition {part['partition']} maxOffset unexpected: {part}")
+
+        # 完成后再 start 是一个新任务（不是旧快照）：startedAt 推进并重新收敛
+        second = data_of(domain(client, "kafka/topics/analysis/start", {"topic": topic}))
+        if second.get("state") not in ("running", "completed") or second.get("startedAt", 0) <= done["startedAt"]:
+            raise AssertionError(f"second analysis/start is not a new run: {second} vs {done}")
+        again = wait_until(lambda: finished(topic, "completed"), "second analysis run completed", timeout=30,
+                           detail=lambda: jsonlib.dumps(status(topic)))
+        if again.get("startedAt", 0) <= done["startedAt"] or again.get("scanned") != count:
+            raise AssertionError(f"second analysis run did not converge: {again}")
+        if (again.get("result") or {}).get("total") != total:
+            raise AssertionError(f"second analysis run total differs from the first: {again.get('result')} vs {total}")
+
+        # cancel：大 topic 上 start 的响应返回时任务仍在跑，紧跟的 cancel 必须生效
+        first = data_of(domain(client, "kafka/topics/analysis/start", {"topic": bulky}))
+        if first.get("state") != "running" or first.get("total") != bulk_total:
+            raise AssertionError(f"analysis/start on the bulky topic unexpected: {first}")
+        cancelled = data_of(domain(client, "kafka/topics/analysis/cancel", {"topic": bulky}))
+        final = wait_until(lambda: finished(bulky, "canceled"), "cancelled analysis settled on canceled",
+                           timeout=10, detail=lambda: jsonlib.dumps(status(bulky)))
+        if final.get("result") or cancelled.get("topic") != bulky:
+            raise AssertionError(f"cancelled analysis must not publish a result: {final}")
+        never = data_of(domain(client, "kafka/topics/analysis/cancel", {"topic": TOPIC_BINARY}))
+        if never.get("state") != "none" or never.get("topic") != TOPIC_BINARY:
+            raise AssertionError(f"cancel of a never-started analysis must report none: {never}")
+        for method in ("start", "status", "cancel"):
+            expect_param_error(lambda method=method: domain(client, f"kafka/topics/analysis/{method}", {}),
+                               ("topic is required",))
+        expect_business_error(lambda: domain(client, "kafka/topics/analysis/start", {"topic": f"nope-{RUN}"}))
+    finally:
+        connect(client, writable)
+        delete_topic(client, topic)
+        delete_topic(client, bulky)
+        delete_topic(client, probe)
+
+
+@scenario("S24", "messages/filter/test: CEL evaluation + errors")
+def run_s24(client: SidecarClient) -> None:
+    """S24 CEL 智能过滤器试跑（不触网、不需要连接）：命中/不命中与错误都落在 result。"""
+    def test(**params):
+        return data_of(domain(client, "kafka/messages/filter/test", params))
+
+    def check(params, result=None, error=None):
+        outcome = test(**params)
+        if result is not None and (outcome.get("result") is not result or outcome.get("error")):
+            raise AssertionError(f"filter/test {params} -> {outcome}, want result={result}")
+        if error is not None and (error not in str(outcome.get("error", "")) or outcome.get("result") is not False):
+            raise AssertionError(f"filter/test {params} -> {outcome}, want error ~{error!r}")
+
+    failed = {"filterCode": "record.value.status == 'FAILED'"}
+    check({**failed, "value": jsonlib.dumps({"status": "FAILED"})}, result=True)
+    check({**failed, "value": jsonlib.dumps({"status": "OK"})}, result=False)
+    check({"filterCode": "has(record.key) && record.keyAsText.startsWith('eu-')", "key": "eu-1"}, result=True)
+    check({"filterCode": "has(record.key)"}, result=False)  # 样例无 key
+    check({"filterCode": "record.headers['trace'] == 't-1' && record.partition == 1 && record.offset == 42 && record.timestampMs == 5",
+           "headers": {"trace": "t-1"}, "partition": 1, "offset": 42, "timestampMs": 5}, result=True)
+    check({"filterCode": "record.value.items[1].sku == 'b'", "value": jsonlib.dumps({"items": [{"sku": "a"}, {"sku": "b"}]})}, result=True)
+    check({"filterCode": "record.value.amount > 5", "value": jsonlib.dumps({"amount": 42})}, result=True)
+    check({"filterCode": "record.value.amount > 50", "value": jsonlib.dumps({"amount": 42})}, result=False)
+    check({"filterCode": "true", "value": "x" * 10}, result=True)
+    # 编译错 / 类型错 / 求值错 / 超长 / 空脚本：错误进 result.error，不是 RPC 错
+    check({"filterCode": "record.value.status =="}, error="celFilter")
+    check({"filterCode": "1 + 1"}, error="must return a boolean")
+    check({"filterCode": "record.value.status", "value": jsonlib.dumps({"status": "OK"})}, error="instead of a boolean")
+    check({"filterCode": "record.value.status == 'x'", "value": "plain text"}, error="no such key")
+    check({"filterCode": "x" * 9000}, error="exceeds")
+    check({"filterCode": "   "}, error="filterCode is required")
+@scenario("S25", "policy gates: read-only + allow_delete (admin)")
+def run_s25(client: SidecarClient) -> None:
+    """S25 策略门禁（policy.go）：只读连接上的管理写方法一律 -32000 blocked + 审计 denied。"""
+    connect(client, make_connection("smoke-ro"))
+    ids = broker_ids(client)
+    if not ids:
+        raise AssertionError("brokers/list returned no broker")
+    clone_target = f"dbx-smoke-noclone-{RUN}"
+    quota_user = f"smoke-ro-{RUN}"
+    group = f"smoke-ro-grp-{RUN}"
+    csv_principal = f"User:smoke-ro-{RUN}"
+    entry_before = broker_config_entry(client, ids[0], BROKER_CONFIG_PROBE)
+    gates = [
+        ("topics-clone", "kafka/topics/clone", {"topic": TOPIC_EVENTS, "newTopic": clone_target}),
+        ("topics-recreate", "kafka/topics/recreate", {"topic": TOPIC_EVENTS, "confirmTopic": TOPIC_EVENTS}),
+        ("topics-replication-update", "kafka/topics/replication/update",
+         {"topic": TOPIC_EVENTS, "replicationFactor": 1}),
+        ("groups-offsets-delete", "kafka/groups/offsets/delete",
+         {"group": group, "topic": TOPIC_EVENTS, "confirmGroup": group}),
+        ("brokers-config-alter", "kafka/brokers/config/alter",
+         {"name": BROKER_CONFIG_PROBE, "value": BROKER_CONFIG_PROBE_VALUE}),
+        ("brokers-logdirs-move", "kafka/brokers/logdirs/move",
+         {"brokerId": ids[0], "topic": TOPIC_EVENTS, "partition": 0, "logDir": "/tmp/dbx-smoke-elsewhere"}),
+        ("acls-template-create", "kafka/acls/template/create",
+         {"kind": "consumer", "principal": csv_principal, "topics": [TOPIC_EVENTS]}),
+        ("quotas-upsert", "kafka/quotas/upsert",
+         {"user": quota_user, "quotas": {"producer_byte_rate": 1024}}),
+    ]
+    mark = len(client.events)
+    for action, method, params in gates:
+        expect_blocked(lambda method=method, params=params: domain(client, method, params),
+                       ("read-only", "blocked"))
+        require_audit(client, mark, action, "denied")
+
+    # acls/csv/sync 的写门禁排在「拉取现状求差集」之后：集群没有 ACL authorizer
+    # 时 DescribeACLs 先报 SECURITY_DISABLED，门禁走不到 —— 记为该项未验。
+    def sync():
+        return domain(client, "kafka/acls/csv/sync",
+                      {"content": f"{ACL_CSV_HEADER}\n{csv_principal},TOPIC,LITERAL,{TOPIC_EVENTS},READ,ALLOW,*"})
+
+    # 判别顺序：门禁文案本身含 "acls"（撞上 NO_AUTHORIZER_MARKERS 的 "acl"），
+    # 所以先判门禁、再判无 authorizer，其余错误原样抛出。
+    try:
+        sync()
+        raise AssertionError("read-only acls/csv/sync succeeded")
+    except SidecarError as cause:
+        lowered = str(cause).lower()
+        if cause.code == -32000 and "read-only" in lowered and "blocked" in lowered:
+            require_audit(client, mark, "acls-csv-sync", "denied")
+        elif is_no_authorizer(cause):
+            partial("S25", "acls/csv/sync write gate not exercised (cluster has no ACL authorizer)")
+        else:
+            raise
+
+    # 门禁先于一切 broker 写：被拦下的调用不留副作用
+    if clone_target in topic_names(client, includeInternal=True):
+        raise AssertionError(f"read-only clone created {clone_target}")
+    if quota_user in quota_rows(client):
+        raise AssertionError(f"read-only quotas/upsert created {quota_user}")
+    if broker_config_entry(client, ids[0], BROKER_CONFIG_PROBE) != entry_before:
+        raise AssertionError("read-only brokers/config/alter changed the broker config")
+
+    # 可写但 allow_delete=false：critical 类操作额外拒绝
+    connect(client, make_connection("smoke-nodelete", read_only=False, allow_delete=False))
+    mark = len(client.events)
+    expect_blocked(lambda: domain(client, "kafka/topics/recreate",
+                                  {"topic": TOPIC_EVENTS, "confirmTopic": TOPIC_EVENTS}),
+                   ("allow delete", "blocked"))
+    require_audit(client, mark, "topics-recreate", "denied")
+    expect_blocked(lambda: domain(client, "kafka/groups/offsets/delete",
+                                  {"group": group, "topic": TOPIC_EVENTS, "confirmGroup": group}),
+                   ("allow delete", "blocked"))
+    require_audit(client, mark, "groups-offsets-delete", "denied")
+    if TOPIC_EVENTS not in topic_names(client):
+        raise AssertionError(f"seeded topic {TOPIC_EVENTS} missing after a blocked recreate")
+
+
+@scenario("S26", "writable: topics/clone, replication, recreate")
+def run_s26(client: SidecarClient) -> None:
+    """S26 可写 happy path（一）：clone / replication/update / recreate。"""
+    connect(client, make_connection("smoke-main", read_only=False, allow_delete=True))
+    ids = broker_ids(client)
+    src = f"dbx-smoke-clone-src-{RUN}"
+    dst = f"dbx-smoke-clone-dst-{RUN}"
+    alt = f"dbx-smoke-clone-alt-{RUN}"
+    wide = f"dbx-smoke-clone-wide-{RUN}"
+    spec = {"retention.ms": "987654321", "max.message.bytes": "1234567"}
+    create_topic(client, src, partitions=3, config=spec)
+    try:
+        wait_until(lambda: dynamic_topic_config(client, src) == spec or None,
+                   "source topic dynamic config", timeout=10,
+                   detail=lambda: jsonlib.dumps(dynamic_topic_config(client, src)))
+        for index in range(4):
+            produce(client, src, key=f"clone-{index % 2}", value=f"clone-{RUN}-{index}")
+
+        def clone(source, target, **extra):
+            return data_of(domain(client, "kafka/topics/clone", {"topic": source, "newTopic": target, **extra}))
+
+        def led_partitions(topic, want):
+            try:
+                parts = topic_partitions(client, topic)
+            except SidecarError:
+                return None  # metadata not propagated yet
+            return parts if len(parts) == want and all(p.get("leader", -1) >= 0 for p in parts) else None
+
+        def empty_offsets(topic, partitions):
+            offsets = latest_offsets(client, topic, tolerate_error=True)
+            return offsets if offsets == {p: 0 for p in partitions} else None
+
+        # clone 复制规格（分区/副本/topic 级动态配置），不复制消息
+        mark = len(client.events)
+        cloned = clone(src, dst)
+        if cloned != {"topic": dst, "partitions": 3, "replicationFactor": 1, "config": spec}:
+            raise AssertionError(f"topics/clone result unexpected: {cloned}")
+        wait_until(lambda: led_partitions(dst, 3), "clone listed with 3 led partitions")
+        wait_until(lambda: dynamic_topic_config(client, dst) == spec or None, "clone dynamic config copied")
+        wait_until(lambda: empty_offsets(dst, [0, 1, 2]), "clone partitions empty",
+                   detail=lambda: str(latest_offsets(client, dst, tolerate_error=True)))
+        if consume(client, topic=dst).get("matched", 0):
+            raise AssertionError("topics/clone copied messages: it is a spec-only clone")
+        require_audit(client, mark, "topics-clone", "ok")
+
+        # 覆盖参数：partitions=2
+        mark = len(client.events)
+        overridden = clone(src, alt, partitions=2)
+        if overridden != {"topic": alt, "partitions": 2, "replicationFactor": 1, "config": spec}:
+            raise AssertionError(f"topics/clone override result unexpected: {overridden}")
+        wait_until(lambda: led_partitions(alt, 2), "override clone listed with 2 led partitions")
+        require_audit(client, mark, "topics-clone", "ok")
+
+        # 参数校验（-32602）与 broker 错误（-32000）
+        expect_param_error(lambda: clone(src, src), ("differ",))
+        expect_param_error(lambda: clone(src, ""), ("required",))
+        expect_business_error(lambda: clone(f"nope-{RUN}", dst + "-x"))  # unknown source
+        expect_business_error(lambda: clone(src, dst))  # target already exists
+        if len(ids) == 1:
+            expect_business_error(lambda: clone(src, wide, replicationFactor=2))
+            if wide in topic_names(client, includeInternal=True):
+                raise AssertionError(f"clone with an impossible replication factor created {wide}")
+
+        # replication/update：单 broker 上 RF 无法变化，验证参数校验与现状不变
+        def update(topic, replication_factor):
+            return domain(client, "kafka/topics/replication/update",
+                          {"topic": topic, "replicationFactor": replication_factor})
+
+        expect_param_error(lambda: update(src, 0), ("at least 1",))
+        expect_param_error(lambda: update(src, 1), ("already has replicationfactor 1",))
+        expect_param_error(lambda: update("", 1), ("required",))
+        if len(ids) == 1:
+            expect_param_error(lambda: update(src, 2), ("exceeds broker count",))
+        expect_business_error(lambda: update(f"nope-{RUN}", 1))
+        if any(len(p.get("replicas", [])) != 1 for p in topic_partitions(client, src)):
+            raise AssertionError("topics/replication/update changed the replication factor of an rf=1 topic")
+
+        # recreate：confirmTopic 精确同名门禁（-32602）-> 重建后数据清空、配置保留
+        def recreate(topic, confirm):
+            return domain(client, "kafka/topics/recreate", {"topic": topic, "confirmTopic": confirm})
+
+        before = latest_offsets(client, src)
+        if set(before) != {0, 1, 2} or sum(before.values()) != 4:
+            raise AssertionError(f"source topic offsets before recreate unexpected: {before}")
+        mark = len(client.events)
+        expect_param_error(lambda: recreate(src, f"not-{src}"), ("confirmtopic",))
+        require_audit(client, mark, "topics-recreate", "denied")
+        expect_param_error(lambda: recreate(src, ""), ("confirmtopic",))
+        expect_param_error(lambda: recreate("", ""), ("topic is required",))
+        if latest_offsets(client, src) != before:
+            raise AssertionError("records changed after a rejected recreate")
+        mark = len(client.events)
+        recreated = data_of(recreate(src, src))
+        if recreated != {"topic": src, "partitions": 3, "replicationFactor": 1, "config": spec}:
+            raise AssertionError(f"topics/recreate result unexpected: {recreated}")
+        require_audit(client, mark, "topics-recreate", "ok")
+        wait_until(lambda: empty_offsets(src, [0, 1, 2]), "recreated topic back with empty partitions",
+                   detail=lambda: str(latest_offsets(client, src, tolerate_error=True)))
+        wait_until(lambda: dynamic_topic_config(client, src) == spec or None,
+                   "recreated topic kept its dynamic config", timeout=10)
+
+        def described():
+            try:
+                return topic_partitions(client, src)
+            except SidecarError:
+                return None  # the sidecar's metadata cache can lag the delete + create for seconds
+
+        if len(wait_until(described, "recreated topic described with its partitions")) != 3:
+            raise AssertionError("recreated topic lost partitions")
+        if consume(client, topic=src).get("matched", 0):
+            raise AssertionError("recreated topic still holds records")
+        # 注意：src 在重建前只生产、不消费。实测对「同一连接上消费过的 topic」执行
+        # recreate 后，该连接上的 messages/consume 会稳定返回空结果（已单独上报的
+        # 发布代码缺陷：共享 client / 消费池缓存的旧 topic ID 未失效），在这里先
+        # 消费会让「重建后数据清空」的断言失去判别力。修复后把「重建前先消费
+        # 一次、重建后再生产并消费」加回来即可作为回归用例。
+        expect_business_error(lambda: recreate(f"nope-{RUN}", f"nope-{RUN}"))
+    finally:
+        for topic in (src, dst, alt, wide):
+            delete_topic(client, topic)
+
+
+@scenario("S27", "writable: broker config, quotas, logdirs/move")
+def run_s27(client: SidecarClient) -> None:
+    """S27 可写 happy path（二）：动态配置 / quota / log dir 迁移。"""
+    connect(client, make_connection("smoke-main", read_only=False, allow_delete=True))
+    ids = broker_ids(client)
+    broker = ids[0]
+    user = f"dbx-smoke-quota-{RUN}"
+    mover = f"dbx-smoke-mover-{RUN}"
+
+    def alter(**params):
+        return data_of(domain(client, "kafka/brokers/config/alter", params))
+
+    def entry():
+        return broker_config_entry(client, broker, BROKER_CONFIG_PROBE)
+
+    def source_is(want):
+        return entry() if entry().get("source") == want else None
+
+    def quota_is(want):
+        # want 可能是 None（实体已移除）：命中必须返回真值，不能返回 want 本身
+        return True if quota_rows(client).get(user) == want else None
+
+    def upsert(**params):
+        return data_of(domain(client, "kafka/quotas/upsert", params))
+
+    def move(**params):
+        return domain(client, "kafka/brokers/logdirs/move", params)
+
+    try:
+        # 上一次中断的 run 可能遗留动态值：先回落默认（value 缺省 = 删除）
+        alter(name=BROKER_CONFIG_PROBE, brokerId=broker)
+        alter(name=BROKER_CONFIG_PROBE)
+        wait_until(lambda: source_is("DEFAULT_CONFIG"), "probe config at default", timeout=10,
+                   detail=lambda: jsonlib.dumps(entry()))
+
+        mark = len(client.events)
+        if alter(name=BROKER_CONFIG_PROBE, value=BROKER_CONFIG_PROBE_VALUE, brokerId=broker) != {"success": True}:
+            raise AssertionError("brokers/config/alter (set) did not report success")
+        wait_until(lambda: source_is("DYNAMIC_BROKER_CONFIG"), "broker config set visible", timeout=10,
+                   detail=lambda: jsonlib.dumps(entry()))
+        if entry().get("value") != BROKER_CONFIG_PROBE_VALUE or entry().get("isDefault"):
+            raise AssertionError(f"dynamic broker config entry unexpected: {entry()}")
+        require_audit(client, mark, "brokers-config-alter", "ok")
+        # 幂等：同值再设一次，仍是该动态值
+        alter(name=BROKER_CONFIG_PROBE, value=BROKER_CONFIG_PROBE_VALUE, brokerId=broker)
+        if entry().get("source") != "DYNAMIC_BROKER_CONFIG" or entry().get("value") != BROKER_CONFIG_PROBE_VALUE:
+            raise AssertionError(f"idempotent re-set changed the config: {entry()}")
+        # value=null 删除 -> 回落默认
+        mark = len(client.events)
+        if alter(name=BROKER_CONFIG_PROBE, brokerId=broker) != {"success": True}:
+            raise AssertionError("brokers/config/alter (delete) did not report success")
+        wait_until(lambda: source_is("DEFAULT_CONFIG"), "broker config delete visible")
+        require_audit(client, mark, "brokers-config-alter", "ok")
+
+        # 集群级默认：不带 brokerId
+        mark = len(client.events)
+        alter(name=BROKER_CONFIG_PROBE, value=BROKER_CONFIG_PROBE_VALUE)
+        wait_until(lambda: source_is("DYNAMIC_DEFAULT_BROKER_CONFIG"), "cluster-default config visible", timeout=10,
+                   detail=lambda: jsonlib.dumps(entry()))
+        audits = audits_since(client, mark, "brokers-config-alter")
+        if not audits or audits[-1].get("target") != f"cluster-default/{BROKER_CONFIG_PROBE}":
+            raise AssertionError(f"cluster-default alter not audited with its scope: {audits}")
+        if any(row.get("detail") for row in audits):
+            raise AssertionError("broker config audit must not carry the config value")
+        mark = len(client.events)
+        alter(name=BROKER_CONFIG_PROBE)
+        wait_until(lambda: source_is("DEFAULT_CONFIG"), "cluster-default config removed")
+        require_audit(client, mark, "brokers-config-alter", "ok")
+        expect_param_error(lambda: alter(name="", value="1"), ("name is required",))
+        expect_business_error(lambda: alter(name=BROKER_CONFIG_PROBE, value="1", brokerId=max(ids) + 1000))
+
+        # quotas：upsert 是该实体的期望全集 —— 未列出的现有 key 被移除；空集 = 移除实体
+        mark = len(client.events)
+        if upsert(user=user, quotas={"producer_byte_rate": 1024}) != {"success": True}:
+            raise AssertionError("quotas/upsert did not report success")
+        wait_until(lambda: quota_is({"producer_byte_rate": 1024}), "quota visible in quotas/list",
+                   detail=lambda: jsonlib.dumps(quota_rows(client)))
+        upsert(user=user, quotas={"consumer_byte_rate": 2048})
+        wait_until(lambda: quota_is({"consumer_byte_rate": 2048}), "quota keys replaced")
+        upsert(user=user, quotas={})
+        wait_until(lambda: quota_is(None), "quota entity removed")
+        require_audit(client, mark, "quotas-upsert", "ok")
+        expect_param_error(lambda: upsert(user=user, quotas={"producer_byte_rate": -1}), ("invalid quota",))
+        expect_param_error(lambda: upsert(quotas={"producer_byte_rate": 1}), ("at least one of user",))
+        if user in quota_rows(client):
+            raise AssertionError(f"rejected quotas/upsert still created {user}")
+
+        # logdirs/move：单 log dir 的 broker 上，迁回同一目录是 no-op；不存在的目录受控报错
+        create_topic(client, mover, partitions=1)
+        produce(client, mover, key="move", value="move", count=3)
+
+        def replica_dir():
+            dirs = data_of(domain(client, "kafka/brokers/logdirs", {"brokerIds": [broker]})).get("logDirs") or []
+            for row in dirs:
+                for topic in row.get("topics", []):
+                    if topic.get("topic") == mover and any(p.get("partition") == 0 for p in topic.get("partitions", [])):
+                        return row.get("dir")
+            return None
+
+        home = wait_until(replica_dir, "scratch replica visible in brokers/logdirs")
+        expect_param_error(move, ("required",))
+        mark = len(client.events)
+        if data_of(move(brokerId=broker, topic=mover, partition=0, logDir=home)) != {"success": True}:
+            raise AssertionError("logdirs/move to the current directory did not report success")
+        require_audit(client, mark, "brokers-logdirs-move", "ok")
+        mark = len(client.events)
+        expect_business_error(lambda: move(brokerId=broker, topic=mover, partition=0,
+                                           logDir="/tmp/dbx-smoke-absent"), ("log_dir",))
+        require_audit(client, mark, "brokers-logdirs-move", "error")
+        if replica_dir() != home:
+            raise AssertionError(f"replica left its log dir after a rejected move: {replica_dir()!r} != {home!r}")
+    finally:
+        # 动态配置/quota 必须回落：--keep 的容器会被下一轮复用
+        for params in ({"name": BROKER_CONFIG_PROBE, "brokerId": broker}, {"name": BROKER_CONFIG_PROBE}):
+            try:
+                alter(**params)
+            except (SidecarError, AssertionError):
+                pass
+        try:
+            upsert(user=user, quotas={})
+        except (SidecarError, AssertionError):
+            pass
+        delete_topic(client, mover)
+
+
+# -- S28/S29：进程内 mock 的 ksqlDB / Prometheus ----------------------------------
+#
+# 测试编排里没有 ksqlDB / Prometheus / Pushgateway 容器，sidecar 的这几个 HTTP
+# 面用进程内 loopback mock 实跑（与 S18 的进程内 SOCKS5 同一思路：sidecar 跑在
+# 宿主机上，127.0.0.1 直达，不出本机）。mock 只回答固定形状，断言落在「sidecar
+# 发了什么、怎么解析、校验与降级」上。
+
+KSQL_COLUMNS = ["`ID` INT", "`NAME` STRING"]
+KSQL_ROWS = [[1, "name-1"], [2, "name-2"], [3, "name-3"]]
+KSQL_PRINT_LINES = ["Key format: KAFKA_STRING", "Value format: JSON", '1 | {"ID":1}', '2 | {"ID":2}']
+KSQL_SUCCESS_TABLE = {"header": "Query Result", "columnNames": ["Result"], "values": [["Success"]]}
+
+
+def ksql_mock() -> MockHTTP:
+    """Loopback stand-in for the ksqlDB REST API.
+
+    Each ksqlDB "server" a connection declares is this one mock behind a path
+    prefix, so a prefix models a behaviour: /info, /ksql (answered by the
+    statement's verb), /query (a push query streamed as a JSON array),
+    /print/query (plain-text PRINT output), /stall/query (header + one row,
+    then silence until close()), /broken/ksql (400), /redirect/* (302).
+    """
+    mock = MockHTTP()
+
+    def reply(payload, status: int = 200):
+        return status, "application/json", jsonlib.dumps(payload).encode(), None
+
+    mock.route("GET", "/info", lambda body, query, headers: reply({
+        "KsqlServerInfo": {"version": "0.28.2", "kafkaClusterId": "mock-cluster",
+                           "ksqlServiceId": "ksql_0", "serverStatus": "RUNNING"}}))
+
+    def statement(body, query, headers):
+        text = jsonlib.loads(body).get("ksql", "").upper()
+        if text.startswith("LIST STREAMS"):
+            return reply([{"@type": "streams", "streams": [
+                {"type": "STREAM", "name": "ORDERS", "topic": "orders", "keyFormat": "KAFKA", "valueFormat": "JSON"}]}])
+        if text.startswith("LIST TABLES"):
+            return reply([{"@type": "tables", "tables": [
+                {"type": "TABLE", "name": "TOTALS", "topic": "totals", "keyFormat": "KAFKA", "valueFormat": "JSON"}]}])
+        if text.startswith("SHOW"):
+            return reply([{"@type": "currentStatus", "commandStatus": {"status": "SUCCESS", "message": "ok"}}])
+        if text.startswith("FAIL"):
+            return reply({"message": "mock: statement rejected"}, status=400)  # ksqlDB reports SQL errors as 400
+        return 200, "application/json", b"[]", None  # CREATE / DROP / TERMINATE: no entity -> Success
+    mock.route("POST", "/ksql", statement)
+
+    items = [{"header": {"schema": "`ID` INT, `NAME` STRING"}}]
+    items += [{"row": {"columns": row}} for row in KSQL_ROWS]
+
+    def push_query(body, query, headers):
+        def chunks():  # streamed item by item, so maxRows really cuts a live stream
+            yield b"["
+            for index, item in enumerate(items):
+                yield (b",\n" if index else b"\n") + jsonlib.dumps(item).encode()
+            yield b"\n]"
+        return 200, "application/json", chunks(), None
+    mock.route("POST", "/query", push_query)
+
+    printed = ("\n".join(KSQL_PRINT_LINES) + "\n").encode()
+    mock.route("POST", "/print/query", lambda body, query, headers: (200, "text/plain", printed, None))
+
+    def stall_query(body, query, headers):
+        def chunks():  # a push query that never ends; close() releases the handler
+            yield b'[{"header": {"schema": "`ID` INT"}},\n{"row": {"columns": [7]}},\n'
+            mock.stall(10.0)
+            yield b'{"row": {"columns": [8]}}\n]'
+        return 200, "application/json", chunks(), None
+    mock.route("POST", "/stall/query", stall_query)
+
+    mock.route("POST", "/broken/ksql", lambda body, query, headers: reply({"message": "mock: statement rejected"}, status=400))
+    mock.route("GET", "/redirect/info", lambda body, query, headers: (302, "", b"", {"Location": "/info"}))
+    return mock
+
+
+@scenario("S28", "ksql: validation, info, lists, execute, gates")
+def run_s28(client: SidecarClient) -> None:
+    """S28 ksqlDB 面对进程内 mock 实跑：连接期校验、info / list / execute、门禁。"""
+    mock = ksql_mock()
+    try:
+        servers = [
+            {"name": "mock", "url": mock.url},
+            {"name": "print", "url": mock.url + "/print"},
+            {"name": "stall", "url": mock.url + "/stall"},
+            {"name": "broken", "url": mock.url + "/broken"},
+            {"name": "redir", "url": mock.url + "/redirect"},
+            {"name": "dead", "url": f"http://127.0.0.1:{closed_loopback_port()}"},
+        ]
+        servers_json = jsonlib.dumps(servers)
+
+        # 连接期校验：connection/connect -> -32602，任何端点都不被触达
+        bad_settings = [
+            [{"name": "m", "url": f"{mock.url}?x=1"}],
+            [{"name": "m", "url": f"http://nobody:x@127.0.0.1:{mock.port}"}],
+            [{"name": "m", "url": "ftp://127.0.0.1:1"}],
+            [{"name": "m", "url": f"{mock.url}#frag"}],
+            [{"name": "m", "url": f"{mock.url}/a/../b"}],
+            [{"name": "bad name", "url": mock.url}],
+            [{"name": "a", "url": mock.url}, {"name": "a", "url": mock.url + "/x"}],
+            [{"name": "m", "url": mock.url, "auth": "digest"}],
+            [{"name": "m", "url": mock.url, "auth": "basic"}],  # no ksqldb_credentials supplied
+            ["nope"],
+        ]
+        for setting in bad_settings:
+            expect_param_error(lambda setting=setting: connect(
+                client, make_connection("smoke-ksql-bad", ksqldb_servers=jsonlib.dumps(setting))), ("ksqldb",))
+        if mock.requests:
+            raise AssertionError("a rejected ksqldb_servers setting still reached the mock")
+
+        connect(client, make_connection("smoke-ksql", read_only=False, allow_delete=True, ksqldb_servers=servers_json))
+
+        def call(method, **params):
+            return data_of(domain(client, "kafka/ksql/" + method, params))
+
+        def execute(statement, server="mock", **params):
+            return call("execute", server=server, ksql=statement, **params)
+
+        # servers/list 回显连接配置（auth 缺省补 none）
+        listed = call("servers/list").get("servers") or []
+        if ([(s.get("name"), s.get("url"), s.get("auth")) for s in listed]
+                != [(s["name"], s["url"], "none") for s in servers]):
+            raise AssertionError(f"ksql/servers/list unexpected: {listed}")
+
+        info = call("info", server="mock")
+        if info != {"version": "0.28.2", "kafkaClusterId": "mock-cluster", "ksqlServiceId": "ksql_0", "serverStatus": "RUNNING"}:
+            raise AssertionError(f"ksql/info unexpected: {info}")
+        expect_param_error(lambda: call("info"), ("unknown ksqldb server",))
+        expect_param_error(lambda: call("info", server="nope"), ("unknown ksqldb server",))
+        expect_business_error(lambda: call("info", server="dead"), ("ksqldb connection failed",))
+        # 重定向只作为响应交给调用方，绝不跟随
+        reached = len(mock.requests)
+        expect_business_error(lambda: call("info", server="redir"), ("http 302",))
+        if len(mock.requests) != reached + 1 or mock.requests[-1][1] != "/redirect/info":
+            raise AssertionError("a ksqlDB redirect must be answered, never followed")
+
+        streams = call("streams/list", server="mock").get("streams") or []
+        if ([(s.get("name"), s.get("topic"), s.get("keyFormat"), s.get("valueFormat")) for s in streams]
+                != [("ORDERS", "orders", "KAFKA", "JSON")]):
+            raise AssertionError(f"ksql/streams/list unexpected: {streams}")
+        tables = call("tables/list", server="mock").get("tables") or []
+        if [t.get("name") for t in tables] != ["TOTALS"]:
+            raise AssertionError(f"ksql/tables/list unexpected: {tables}")
+        # list 语句被服务端拒绝 -> 错误表转业务错
+        expect_business_error(lambda: call("streams/list", server="broken"), ("ksqldb: mock: statement rejected",))
+
+        # SHOW：无分号的语句由 sidecar 补齐；属性透传；响应是一张 Status 表
+        properties = {"ksql.streams.auto.offset.reset": "earliest"}
+        shown = execute("SHOW STREAMS", streamsProperties=properties)
+        if (shown.get("kind"), shown.get("statement"), shown.get("truncated")) != ("statement", "SHOW", False) or "durationMs" not in shown:
+            raise AssertionError(f"ksql/execute SHOW unexpected: {shown}")
+        if shown.get("tables") != [{"header": "Status", "columnNames": ["status", "message"], "values": [["SUCCESS", "ok"]]}]:
+            raise AssertionError(f"SHOW tables unexpected: {shown.get('tables')}")
+        sent = mock.seen("POST", "/ksql")[-1]  # (method, path, query, body, headers)
+        body = jsonlib.loads(sent[3])
+        if body.get("ksql") != "SHOW STREAMS;" or body.get("streamsProperties") != properties:
+            raise AssertionError(f"statement sent to ksqlDB unexpected: {body}")
+        if sent[4].get("Accept") != "application/vnd.ksql.v1+json":
+            raise AssertionError(f"ksqlDB Accept header unexpected: {sent[4].get('Accept')}")
+
+        # SELECT -> /query 流：列名取自 header.schema；maxRows 截断
+        query = execute("SELECT * FROM ORDERS EMIT CHANGES;")
+        if (query.get("kind"), query.get("statement"), query.get("truncated")) != ("query", "SELECT", False):
+            raise AssertionError(f"ksql/execute SELECT unexpected: {query}")
+        if query.get("tables") != [{"header": "Row", "columnNames": KSQL_COLUMNS, "values": KSQL_ROWS}]:
+            raise AssertionError(f"SELECT tables unexpected: {query.get('tables')}")
+        limited = execute("SELECT * FROM ORDERS EMIT CHANGES;", maxRows=2)
+        if limited.get("truncated") is not True or limited.get("tables") != [
+                {"header": "Row", "columnNames": KSQL_COLUMNS, "values": KSQL_ROWS[:2]}]:
+            raise AssertionError(f"SELECT maxRows=2 unexpected: {limited}")
+
+        # PRINT -> /query 的纯文本行
+        printed = execute("PRINT orders FROM BEGINNING;", server="print")
+        if (printed.get("kind"), printed.get("statement"), printed.get("truncated")) != ("query", "PRINT", False):
+            raise AssertionError(f"ksql/execute PRINT unexpected: {printed}")
+        if printed.get("tables") != [{"header": "Print", "columnNames": ["record"], "values": [[line] for line in KSQL_PRINT_LINES]}]:
+            raise AssertionError(f"PRINT tables unexpected: {printed.get('tables')}")
+        limited = execute("PRINT orders FROM BEGINNING;", server="print", maxRows=2)
+        if limited.get("truncated") is not True or limited.get("tables") != [
+                {"header": "Print", "columnNames": ["record"], "values": [[line] for line in KSQL_PRINT_LINES[:2]]}]:
+            raise AssertionError(f"PRINT maxRows=2 unexpected: {limited}")
+
+        # 不收尾的 push query：到 timeoutMs 截止，已读到的行保留并标记 truncated
+        started = time.monotonic()
+        stalled = execute("SELECT * FROM ORDERS EMIT CHANGES;", server="stall", timeoutMs=1500)
+        elapsed = time.monotonic() - started
+        if (stalled.get("truncated"), stalled.get("tables")) != (
+                True, [{"header": "Row", "columnNames": ["`ID` INT"], "values": [[7]]}]) or not 1.0 <= elapsed <= 10:
+            raise AssertionError(f"stalled push query unexpected after {elapsed:.2f}s: {stalled}")
+
+        # 400 + ksqlDB 错误体 -> error 表：响应本身成功，审计记 error
+        mark = len(client.events)
+        failed = execute("FAIL;")
+        if (failed.get("kind"), failed.get("statement")) != ("statement", "FAIL") or failed.get("tables") != [
+                {"header": "Execution error", "columnNames": ["message"], "values": [["mock: statement rejected"]], "error": True}]:
+            raise AssertionError(f"rejected statement unexpected: {failed}")
+        require_audit(client, mark, "ksql/execute/fail", "error")
+
+        # 语句与限额校验：-32602，且不触达服务端
+        reached = len(mock.requests)
+        for statement, params, markers in [
+            ("", {}, ("ksql statement is required",)),
+            ("SELECT 1; SELECT 2;", {}, ("exactly one ksqldb statement",)),
+            ("SELECT 'abc;", {}, ("unterminated quote",)),
+            ("SHOW PROPERTIES;", {"maxRows": -1}, ("maxrows must be between 1 and 1000",)),
+            ("SHOW PROPERTIES;", {"maxRows": 5000}, ("maxrows must be between 1 and 1000",)),
+            ("SHOW PROPERTIES;", {"timeoutMs": 10}, ("timeoutms must be between 1000 and 120000",)),
+            ("SHOW PROPERTIES;", {"timeoutMs": 120001}, ("timeoutms must be between 1000 and 120000",)),
+        ]:
+            expect_param_error(lambda statement=statement, params=params: execute(statement, **params), markers)
+        if len(mock.requests) != reached:
+            raise AssertionError("a rejected statement still reached the mock")
+
+        # 只读连接：改变服务端状态的语句一律 blocked，审计记动词 + 对象，服务端不被触达
+        create = "CREATE STREAM s (a INT) WITH (kafka_topic='x', value_format='JSON');"
+        connect(client, make_connection("smoke-ksql-ro", ksqldb_servers=servers_json))
+        mark = len(client.events)
+        reached = len(mock.requests)
+        expect_blocked(lambda: execute(create), ("read-only", "blocked"))
+        require_audit(client, mark, "ksql/execute/create", "denied")
+        expect_blocked(lambda: execute("DROP STREAM ORDERS;", confirmTarget="ORDERS"), ("read-only", "blocked"))
+        if [row.get("target") for row in audits_since(client, mark, "ksql/execute/drop")] != ["mock/ORDERS"]:
+            raise AssertionError("a denied DROP must be audited with its object, not the statement text")
+        if len(mock.requests) != reached:
+            raise AssertionError("a blocked ksqlDB write still reached the server")
+        if execute("SHOW TABLES;").get("statement") != "SHOW":
+            raise AssertionError("read statements must still run on a read-only connection")
+
+        # 可写但 allow_delete=false：销毁类语句被拦，其余写语句照常
+        connect(client, make_connection("smoke-ksql-nodelete", read_only=False, allow_delete=False, ksqldb_servers=servers_json))
+        mark = len(client.events)
+        expect_blocked(lambda: execute("DROP STREAM ORDERS;", confirmTarget="ORDERS"), ("allow delete", "blocked"))
+        require_audit(client, mark, "ksql/execute/drop", "denied")
+        created = execute(create)
+        if created.get("tables") != [KSQL_SUCCESS_TABLE] or created.get("statement") != "CREATE":
+            raise AssertionError(f"CREATE on an allow_delete=false connection unexpected: {created}")
+        require_audit(client, mark, "ksql/execute/create", "ok")
+        if any(row.get("detail") for row in audits_since(client, mark, "ksql/execute/create")):
+            raise AssertionError("ksqlDB audit must not carry the statement text")
+
+        # 销毁类语句必须点名确认：不匹配是参数错，不触达服务端
+        connect(client, make_connection("smoke-ksql", read_only=False, allow_delete=True, ksqldb_servers=servers_json))
+        reached = len(mock.requests)
+        for statement in ("DROP STREAM ORDERS;", "DROP STREAM IF EXISTS `ORDERS`;", "DROP TABLE totals;", "TERMINATE ALL;"):
+            expect_param_error(lambda statement=statement: execute(statement), ("confirmtarget must exactly match",))
+        expect_param_error(lambda: execute("DROP STREAM ORDERS;", confirmTarget="OTHER"), ("confirmtarget must exactly match",))
+        if len(mock.requests) != reached:
+            raise AssertionError("an unconfirmed DROP still reached the server")
+        mark = len(client.events)
+        dropped = execute("DROP STREAM IF EXISTS `ORDERS`;", confirmTarget="ORDERS")
+        if dropped.get("tables") != [KSQL_SUCCESS_TABLE] or dropped.get("statement") != "DROP":
+            raise AssertionError(f"confirmed DROP unexpected: {dropped}")
+        if execute("TERMINATE ALL;", confirmTarget="ALL").get("tables") != [KSQL_SUCCESS_TABLE]:
+            raise AssertionError("confirmed TERMINATE unexpected")
+        audited = {row.get("target"): row.get("result") for action in ("ksql/execute/drop", "ksql/execute/terminate")
+                   for row in audits_since(client, mark, action)}
+        if audited != {"mock/ORDERS": "ok", "mock/ALL": "ok"}:
+            raise AssertionError(f"confirmed DROP/TERMINATE audit unexpected: {audited}")
+    finally:
+        mock.close()
+
+
+# mock exporter 的 exposition：BrokerTopicMetrics 的 broker 总量两条（只有 name 标签）、
+# 带 topic 标签的一条，以及三个其他族（其中 process_* / go_* 是 Pushgateway 自己
+# 也导出的族，下推时必须被丢弃）
+PROM_SAMPLE_NAMES = ("kafka_server_BrokerTopicMetrics_FifteenMinuteRate", "process_cpu_seconds_total",
+                     "go_goroutines", "jvm_memory_used_bytes")
+PROM_PUSH_RESERVED = ("process_", "go_")
+PROM_EXPOSITION = b"""# HELP kafka_server_BrokerTopicMetrics_FifteenMinuteRate mock BrokerTopicMetrics rate
+# TYPE kafka_server_BrokerTopicMetrics_FifteenMinuteRate gauge
+kafka_server_BrokerTopicMetrics_FifteenMinuteRate{name="BytesInPerSec"} 11.5
+kafka_server_BrokerTopicMetrics_FifteenMinuteRate{name="BytesOutPerSec"} 22.25
+kafka_server_BrokerTopicMetrics_FifteenMinuteRate{name="BytesInPerSec",topic="t"} 1.5
+# TYPE process_cpu_seconds_total counter
+process_cpu_seconds_total 3
+# TYPE go_goroutines gauge
+go_goroutines 9
+jvm_memory_used_bytes{area="heap"} 123
+"""
+
+
+def prometheus_mock() -> MockHTTP:
+    """Loopback stand-in for a broker's Prometheus exporter, a Prometheus server
+    (HTTP API) and a Pushgateway. A query containing "invalid" answers 400 with
+    a JSON error body, the way Prometheus reports a bad query. Responses echo
+    the received query so the passthrough can be asserted."""
+    mock = MockHTTP()
+
+    def reply(payload, status: int = 200):
+        return status, "application/json", jsonlib.dumps(payload).encode(), None
+
+    def instant(body, query, headers):
+        form = urllib.parse.parse_qs(body.decode())
+        return reply({"status": "success", "echo": form["query"][0], "data": {
+            "resultType": "vector", "result": [{"metric": {"cluster": "smoke"}, "value": [int(form["time"][0]), "1"]}]}})
+
+    def ranged(body, query, headers):
+        form = urllib.parse.parse_qs(body.decode())
+        if "invalid" in form["query"][0]:
+            return reply({"status": "error", "errorType": "bad_data", "error": "mock: parse error"}, status=400)
+        return reply({"status": "success", "echo": form["query"][0], "data": {
+            "resultType": "matrix", "result": [{"metric": {"cluster": "smoke"},
+                                                "values": [[int(form["start"][0]), "1"], [int(form["end"][0]), "2"]]}]}})
+
+    mock.route("GET", "/metrics", lambda body, query, headers: (200, "text/plain", PROM_EXPOSITION, None))
+    mock.route("PUT", "/metrics/job/dbx_smoke/cluster/smoke", lambda body, query, headers: (200, "", b"", None))
+    mock.route("POST", "/api/v1/query", instant)
+    mock.route("POST", "/api/v1/query_range", ranged)
+    for path in ("/redirect/api/v1/query", "/redirect/api/v1/query_range"):
+        mock.route("POST", path, lambda body, query, headers, target=path[len("/redirect"):]:
+                   (302, "", b"", {"Location": target}))
+    return mock
+
+
+def sample_lines(text: str) -> list:
+    """The sample lines of a Prometheus exposition text (comments dropped)."""
+    return [line for line in (text or "").splitlines() if line and not line.startswith("#")]
+
+
+def scraped_lines(text: str) -> list:
+    """The lines of an export that came from the mock exporter (labelled node_id)."""
+    return [line for line in sample_lines(text) if line.split("{")[0].split(" ")[0] in PROM_SAMPLE_NAMES
+            and "node_id=" in line]
+
+
+@scenario("S29", "metrics: validation, export, push, graphs (mock)")
+def run_s29(client: SidecarClient) -> None:
+    """S29 metrics：inferred 指标取自真实集群；scrape / Prometheus / Pushgateway 走进程内 mock。"""
+    mock = prometheus_mock()
+    try:
+        # 连接期校验：connection/connect -> -32602，任何端点都不被触达
+        bad_settings = [
+            {"prometheus": {"url": f"{mock.url}?x=1"}},
+            {"prometheus": {"url": f"http://nobody:x@127.0.0.1:{mock.port}"}},
+            {"prometheus": {"url": "ftp://127.0.0.1:1"}},
+            {"prometheus": {"url": f"{mock.url}#frag"}},
+            {"prometheus": {"url": f"{mock.url}/a/../b"}},
+            {"prometheus": {"url": mock.url, "auth": "digest"}},
+            {"prometheus": {"url": mock.url, "auth": "basic"}},  # no metrics_credentials supplied
+            {"scrape": {"type": "jmx", "port": mock.port}},
+            {"scrape": {"port": 0}},
+            {"scrape": {"port": 70000}},
+            {"scrape": {"port": mock.port, "path": "metrics"}},
+            {"scrape": {"port": mock.port, "path": "/m?x"}},
+            {"scrape": {"port": mock.port, "path": "/a/../metrics"}},
+            {"pushgateway": {"url": mock.url, "job": "bad-job"}},
+            {"pushgateway": {"url": mock.url, "auth": "digest"}},
+            {"bogus": {}},
+            [1, 2],
+        ]
+        for setting in bad_settings:
+            expect_param_error(lambda setting=setting: connect(
+                client, make_connection("smoke-metrics-bad", metrics_config=jsonlib.dumps(setting))), ("metrics",))
+        if mock.requests:
+            raise AssertionError("a rejected metrics_config still reached the mock")
+
+        connect(client, make_connection("smoke-metrics", metrics_config=jsonlib.dumps({
+            "scrape": {"type": "prometheus", "port": mock.port},
+            "prometheus": {"url": mock.url, "clusterLabel": "smoke"},
+            "pushgateway": {"url": mock.url, "job": "dbx_smoke"},
+        })))
+
+        def call(method, **params):
+            return data_of(domain(client, "kafka/metrics/" + method, params))
+
+        def graph(**params):
+            # Prometheus 的响应原样透传：顶层就是 status / data，不能再按 data 信封拆
+            return domain(client, "kafka/metrics/graphs/data", params)
+
+        ids = broker_ids(client)
+
+        # settings 回显归一化后的配置：缺省值补齐（path /metrics、auth none）
+        shown = call("settings")
+        scrape = shown.get("scrape") or {}
+        if (scrape.get("type"), scrape.get("port"), scrape.get("path"), scrape.get("auth")) != ("prometheus", mock.port, "/metrics", "none"):
+            raise AssertionError(f"metrics/settings scrape unexpected: {shown}")
+        if (shown.get("prometheus") or {}).get("url") != mock.url or shown.get("clusterLabel") != "smoke":
+            raise AssertionError(f"metrics/settings prometheus unexpected: {shown}")
+        if (shown.get("pushgateway") or {}).get("job") != "dbx_smoke" or shown.get("pushgateway", {}).get("url") != mock.url:
+            raise AssertionError(f"metrics/settings pushgateway unexpected: {shown}")
+
+        # cluster：kafbat inferred 指标，与 topics/list 对账
+        cluster = call("cluster")
+        samples = cluster.get("metrics")
+        if not isinstance(samples, list) or not isinstance(cluster.get("collectedAt"), int):
+            raise AssertionError(f"metrics/cluster unexpected: {cluster}")
+
+        def gauge(name, **labels):
+            hits = [s.get("value") for s in samples if s.get("name") == name and s.get("labels", {}) == labels]
+            return hits[0] if len(hits) == 1 else None
+
+        listing = {t.get("name"): t.get("partitionCount") for t in data_of(
+            domain(client, "kafka/topics/list", {"includeInternal": True})).get("topics", [])}
+        if gauge("broker_count") != len(ids) or gauge("topic_count") != len(listing):
+            raise AssertionError(
+                f"metrics/cluster broker_count={gauge('broker_count')} topic_count={gauge('topic_count')}, "
+                f"want {len(ids)} / {len(listing)}")
+        if gauge("kafka_topic_partitions", topic=TOPIC_EVENTS) != listing.get(TOPIC_EVENTS):
+            raise AssertionError(f"kafka_topic_partitions for {TOPIC_EVENTS} unexpected: {gauge('kafka_topic_partitions', topic=TOPIC_EVENTS)}")
+        if gauge("kafka_topic_partition_replicas", topic=TOPIC_EVENTS, partition="0") != 1:
+            raise AssertionError("kafka_topic_partition_replicas must be 1 on the single-broker test cluster")
+
+        # broker：log dir 段统计 + 从 exporter 抓到的指标；IO 速率取 broker 总量（单 name 标签）
+        expect_param_error(lambda: domain(client, "kafka/metrics/broker", {}), ("brokerid is required",))
+        expect_param_error(lambda: domain(client, "kafka/metrics/broker", {"brokerId": max(ids) + 1000}), ("unknown broker id",))
+        broker = call("broker", brokerId=ids[0])
+        if (broker.get("brokerId"), broker.get("scraped"), broker.get("error")) != (ids[0], True, None):
+            raise AssertionError(f"metrics/broker unexpected: {broker}")
+        if broker.get("bytesInPerSec") != 11.5 or broker.get("bytesOutPerSec") != 22.25:
+            raise AssertionError(f"metrics/broker IO rates unexpected: {broker.get('bytesInPerSec')} / {broker.get('bytesOutPerSec')}")
+        names = [m.get("name") for m in broker.get("metrics") or []]
+        # exposition 的 6 个样本按名排序（BrokerTopicMetrics 三条 + 三个其他族）
+        want_names = sorted(["kafka_server_BrokerTopicMetrics_FifteenMinuteRate"] * 3
+                            + ["process_cpu_seconds_total", "go_goroutines", "jvm_memory_used_bytes"])
+        if names != want_names:
+            raise AssertionError(f"metrics/broker scraped sample names unexpected: {names}")
+        if "segmentSize" not in broker:
+            raise AssertionError(f"metrics/broker without log-dir segment stats: {broker}")
+
+        # export：inferred + 每个 broker 的抓取结果（带 node_id）
+        export = call("export")
+        body_lines = sample_lines(export.get("text"))
+        if export.get("count") != len(body_lines) or export.get("warnings") != []:
+            raise AssertionError(f"metrics/export count/warnings unexpected: {export.get('count')} {export.get('warnings')}")
+        node = ids[0]
+        if (f'kafka_server_BrokerTopicMetrics_FifteenMinuteRate{{name="BytesInPerSec",node_id="{node}"}} 11.5' not in export["text"]
+                or f"broker_count {len(ids)}" not in export["text"]
+                or "# TYPE kafka_server_BrokerTopicMetrics_FifteenMinuteRate gauge" not in export["text"]):
+            raise AssertionError(f"metrics/export text unexpected:\n{export['text'][:600]}")
+        if len(scraped_lines(export["text"])) != 6:
+            raise AssertionError("metrics/export must carry the 6 scraped samples labelled node_id")
+
+        # push：PUT /metrics/job/<job>/cluster/<label>，Pushgateway 自有族不下推
+        mark = len(client.events)
+        pushed = call("push")
+        puts = mock.seen("PUT", "/metrics/job/dbx_smoke/cluster/smoke")
+        if pushed.get("success") is not True or pushed.get("warnings") != [] or len(puts) != 1:
+            raise AssertionError(f"metrics/push unexpected: {pushed} puts={len(puts)}")
+        sent = puts[-1]  # (method, path, query, body, headers)
+        pushed_lines = sample_lines(sent[3].decode())
+        if pushed.get("pushed") != len(pushed_lines) or len(pushed_lines) != len(body_lines) - 2:
+            raise AssertionError(f"metrics/push pushed={pushed.get('pushed')} lines={len(pushed_lines)} export={len(body_lines)}")
+        if any(line.startswith(PROM_PUSH_RESERVED) for line in pushed_lines):
+            raise AssertionError("metrics/push must drop the families the Pushgateway exports itself")
+        if sent[4].get("Content-Type") != "text/plain; version=0.0.4":
+            raise AssertionError(f"metrics/push Content-Type unexpected: {sent[4].get('Content-Type')}")
+        require_audit(client, mark, "metrics/push", "ok")
+        if audits_since(client, mark, "metrics/push")[-1].get("target") != "dbx_smoke/smoke":
+            raise AssertionError("metrics/push audit target must be <job>/<clusterLabel>")
+
+        # graphs：预定义图清单 + Prometheus HTTP API 透传
+        graphs = call("graphs/list").get("graphs") or []
+        by_id = {graph.get("id"): graph for graph in graphs}
+        per_topic = "kafka_topic_partition_current_offset_per_topic_ts"
+        if set(by_id) != {"broker_bytes_disk_ts", "broker_bytes_disk", "kafka_topic_partition_current_offset", per_topic}:
+            raise AssertionError(f"metrics/graphs/list unexpected: {graphs}")
+        if by_id["broker_bytes_disk_ts"].get("type") != "range" or by_id["broker_bytes_disk_ts"].get("defaultPeriod") != "P7D":
+            raise AssertionError(f"range graph description unexpected: {by_id['broker_bytes_disk_ts']}")
+        if by_id["broker_bytes_disk"].get("type") != "instant" or [p.get("name") for p in by_id[per_topic].get("parameters")] != ["topic"]:
+            raise AssertionError(f"graph descriptions unexpected: {graphs}")
+
+        def last_form(path):
+            request = mock.seen("POST", path)[-1]
+            return urllib.parse.parse_qs(request[3].decode()), request[4]
+
+        data = graph(id="broker_bytes_disk")
+        if (data.get("status"), data.get("echo"), (data.get("data") or {}).get("resultType")) != (
+                "success", 'broker_bytes_disk{cluster="smoke"}', "vector"):
+            raise AssertionError(f"graphs/data instant unexpected: {data}")
+        form, headers = last_form("/api/v1/query")
+        if set(form) != {"query", "time"} or form["query"] != ['broker_bytes_disk{cluster="smoke"}'] or abs(int(form["time"][0]) - time.time()) > 60:
+            raise AssertionError(f"Prometheus instant query unexpected: {form}")
+        if headers.get("Content-Type") != "application/x-www-form-urlencoded":
+            raise AssertionError(f"Prometheus request Content-Type unexpected: {headers.get('Content-Type')}")
+
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        end = start + timedelta(days=9)
+        window = {"from": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "to": end.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        span = int((end - start).total_seconds())
+        data = graph(id="broker_bytes_disk_ts", **window)
+        if (data.get("status"), (data.get("data") or {}).get("resultType")) != ("success", "matrix"):
+            raise AssertionError(f"graphs/data range unexpected: {data}")
+        form, _ = last_form("/api/v1/query_range")
+        if (form["query"] != ['broker_bytes_disk{cluster="smoke"}'] or form["start"] != [str(int(start.timestamp()))]
+                or form["end"] != [str(int(end.timestamp()))] or form["step"] != [str(span // 200)]):
+            raise AssertionError(f"Prometheus range query unexpected: {form}")
+        graph(id="broker_bytes_disk_ts")  # 缺省窗口：最近 7 天
+        form, _ = last_form("/api/v1/query_range")
+        if int(form["end"][0]) - int(form["start"][0]) != 7 * 86400 or form["step"] != [str(7 * 86400 // 200)]:
+            raise AssertionError(f"Prometheus default range window unexpected: {form}")
+        data = graph(id=per_topic, parameters={"topic": 'a"b'}, **window)
+        if data.get("echo") != 'kafka_topic_partition_current_offset{cluster="smoke",topic = "a\\"b"}':
+            raise AssertionError(f"graph parameter escaping unexpected: {data.get('echo')}")
+        data = graph(id=per_topic, parameters={"topic": "invalid"}, **window)
+        if (data.get("status"), data.get("errorType")) != ("error", "bad_data"):
+            raise AssertionError(f"Prometheus 400 body must be passed through as is: {data}")
+
+        reached = len(mock.requests)
+        for params, markers in [
+            ({}, ("unknown graph id",)),
+            ({"id": "nope"}, ("unknown graph id",)),
+            ({"id": per_topic}, ("missing graph parameter: topic",)),
+            ({"id": per_topic, "parameters": {"topic": "x" * 600}}, ("graph parameter is too long: topic",)),
+            ({"id": per_topic, "parameters": {"topic": "t", "bogus": "1"}}, ("unknown graph parameter: bogus",)),
+            ({"id": per_topic, "parameters": {"topic": "t", "cluster": "x"}}, ("unknown graph parameter: cluster",)),
+            ({"id": "broker_bytes_disk_ts", "from": "yesterday"}, ("rfc 3339",)),
+            ({"id": "broker_bytes_disk_ts", "from": window["to"], "to": window["from"]}, ("from must be before to",)),
+            ({"id": "broker_bytes_disk_ts", "from": "2024-12-01T00:00:00Z", "to": window["to"]}, ("at most one year",)),
+        ]:
+            expect_param_error(lambda params=params: domain(client, "kafka/metrics/graphs/data", params), markers)
+        if len(mock.requests) != reached:
+            raise AssertionError("a rejected graphs/data call still reached Prometheus")
+
+        # 重定向只作为响应交给调用方，绝不跟随
+        connect(client, make_connection("smoke-metrics-redir", metrics_config=jsonlib.dumps({"prometheus": {"url": mock.url + "/redirect"}})))
+        reached = len(mock.requests)
+        for graph_id in ("broker_bytes_disk", "broker_bytes_disk_ts"):
+            expect_business_error(lambda graph_id=graph_id: domain(client, "kafka/metrics/graphs/data", {"id": graph_id}),
+                                  ("metrics prometheus request failed (http 302",))
+        if len(mock.requests) != reached + 2 or any(r[1] in ("/api/v1/query", "/api/v1/query_range") for r in mock.requests[reached:]):
+            raise AssertionError("a Prometheus redirect must be answered, never followed")
+
+        # 端点不可达：降级而不是整条失败
+        scrape_down = "metrics scrape connection failed; check network, TLS and endpoint settings"
+        connect(client, make_connection("smoke-metrics-dead", metrics_config=jsonlib.dumps({
+            "scrape": {"port": closed_loopback_port()},
+            "prometheus": {"url": f"http://127.0.0.1:{closed_loopback_port()}"},
+            "pushgateway": {"url": f"http://127.0.0.1:{closed_loopback_port()}"},
+        })))
+        broker = call("broker", brokerId=ids[0])
+        if (broker.get("scraped"), broker.get("metrics"), broker.get("error"), broker.get("bytesInPerSec")) != (False, [], scrape_down, None):
+            raise AssertionError(f"metrics/broker with the exporter down unexpected: {broker}")
+        export = call("export")
+        if export.get("warnings") != sorted(f"broker {node}: {scrape_down}" for node in ids) or scraped_lines(export.get("text")):
+            raise AssertionError(f"metrics/export with the exporter down unexpected: {export.get('warnings')}")
+        mark = len(client.events)
+        expect_business_error(lambda: call("push"), ("metrics pushgateway connection failed",))
+        require_audit(client, mark, "metrics/push", "error")
+        expect_business_error(lambda: domain(client, "kafka/metrics/graphs/data", {"id": "broker_bytes_disk"}),
+                              ("metrics prometheus connection failed",))
+
+        # 未配置 metrics_config：settings 四个空值，graphs 空清单，push / graphs/data 是参数错
+        connect(client, make_connection("smoke-metrics-plain"))
+        if call("settings") != {"scrape": None, "prometheus": None, "pushgateway": None, "clusterLabel": ""}:
+            raise AssertionError(f"metrics/settings without metrics_config unexpected: {call('settings')}")
+        if call("graphs/list") != {"graphs": []}:
+            raise AssertionError("graphs/list without a Prometheus store must be empty")
+        expect_param_error(lambda: call("push"), ("no pushgateway is configured",))
+        expect_param_error(lambda: domain(client, "kafka/metrics/graphs/data", {"id": "broker_bytes_disk"}),
+                           ("no prometheus store is configured",))
+        broker = call("broker", brokerId=ids[0])
+        if (broker.get("scraped"), broker.get("metrics"), broker.get("error")) != (False, [], None):
+            raise AssertionError(f"metrics/broker without metrics_config unexpected: {broker}")
+        export = call("export")
+        if export.get("warnings") != [] or scraped_lines(export.get("text")) or export.get("count") != len(sample_lines(export.get("text"))):
+            raise AssertionError("metrics/export without metrics_config must be the inferred metrics only")
+    finally:
+        mock.close()
+
+
+def acl_csv_line(acl: dict) -> str:
+    """The canonical CSV row of an ACL (the sidecar's comparison key)."""
+    return ",".join(str(acl.get(field) or "") for field in (
+        "principal", "resourceType", "patternType", "resourceName", "operation", "permission", "host"))
+
+
+def acl_line(principal, resource_type, pattern, name, operation) -> str:
+    return f"{principal},{resource_type},{pattern},{name},{operation},ALLOW,*"
+
+
+@scenario("S30", "acls/template/create dry-run expansion")
+def run_s30(client: SidecarClient) -> None:
+    """S30 ACL 模板 dry-run：按 kafbat 模板展开为 ACL 清单，不触 broker。"""
+    # dry-run 先于写门禁：只读连接也能出计划，且不发审计
+    connect(client, make_connection("smoke-ro"))
+    principal = "User:smoke-tpl"
+    mark = len(client.events)
+
+    def template(**params):
+        return data_of(domain(client, "kafka/acls/template/create", params))
+
+    def expand(**params):
+        result = template(dryRun=True, principal=principal, **params)
+        acls = result.get("acls")
+        if result.get("applied") is not False or result.get("errors") != [] or not isinstance(acls, list):
+            raise AssertionError(f"dry-run template must only plan: {result}")
+        if any(acl.get("principal") != principal or acl.get("permission") != "ALLOW" or acl.get("host") != "*" for acl in acls):
+            raise AssertionError(f"dry-run ACL rows unexpected: {acls}")
+        return sorted(acl_csv_line(acl) for acl in acls)
+
+    line = lambda resource_type, pattern, name, operation: acl_line(principal, resource_type, pattern, name, operation)  # noqa: E731
+    # consumer：topics READ+DESCRIBE；groups READ+DESCRIBE；topicsPrefix 额外给 PREFIXED（kind 大小写不敏感）
+    consumer = expand(kind="Consumer", topics=["orders"], groups=["billing"], topicsPrefix="dbx-smoke-")
+    if consumer != sorted([line("TOPIC", "LITERAL", "orders", "READ"), line("TOPIC", "LITERAL", "orders", "DESCRIBE"),
+                           line("TOPIC", "PREFIXED", "dbx-smoke-", "READ"), line("TOPIC", "PREFIXED", "dbx-smoke-", "DESCRIBE"),
+                           line("GROUP", "LITERAL", "billing", "READ"), line("GROUP", "LITERAL", "billing", "DESCRIBE")]):
+        raise AssertionError(f"consumer template unexpected: {consumer}")
+    # producer：topics WRITE+DESCRIBE+CREATE；transactionalId WRITE+DESCRIBE；idempotent -> CLUSTER IDEMPOTENT_WRITE
+    producer = expand(kind="producer", topics=["orders"], transactionalId="txn-1", idempotent=True)
+    if producer != sorted([line("TOPIC", "LITERAL", "orders", "WRITE"), line("TOPIC", "LITERAL", "orders", "DESCRIBE"),
+                           line("TOPIC", "LITERAL", "orders", "CREATE"),
+                           line("TRANSACTIONAL_ID", "LITERAL", "txn-1", "WRITE"), line("TRANSACTIONAL_ID", "LITERAL", "txn-1", "DESCRIBE"),
+                           line("CLUSTER", "LITERAL", "kafka-cluster", "IDEMPOTENT_WRITE")]):
+        raise AssertionError(f"producer template unexpected: {producer}")
+    # streams：inputTopics READ；outputTopics WRITE；applicationId 前缀的 GROUP / TOPIC ALL
+    streams = expand(kind="streams", inputTopics=["orders"], outputTopics=["totals"], applicationId="app-1")
+    if streams != sorted([line("TOPIC", "LITERAL", "orders", "READ"), line("TOPIC", "LITERAL", "totals", "WRITE"),
+                          line("GROUP", "PREFIXED", "app-1", "ALL"), line("TOPIC", "PREFIXED", "app-1", "ALL")]):
+        raise AssertionError(f"streams template unexpected: {streams}")
+
+    for params, markers in [
+        ({"kind": "bogus", "topics": ["orders"]}, ("kind must be consumer, producer, or streams",)),
+        ({"kind": "consumer"}, ("template produced no acls",)),
+        ({"kind": "streams", "inputTopics": ["orders"], "outputTopics": ["totals"]}, ("applicationid is required for streams acls",)),
+    ]:
+        expect_param_error(lambda params=params: template(dryRun=True, principal=principal, **params), markers)
+    expect_param_error(lambda: template(dryRun=True, kind="consumer", topics=["orders"], principal="bob"), ("principal must look like user:name",))
+    expect_param_error(lambda: template(dryRun=True, kind="consumer", topics=["orders"], principal=""), ("principal is required",))
+    # 模板校验先于写门禁：非 dry-run 的非法模板在只读连接上也是参数错
+    expect_param_error(lambda: template(kind="bogus", topics=["orders"], principal=principal), ("kind must be consumer, producer, or streams",))
+    if audits_since(client, mark, "acls-template-create"):
+        raise AssertionError("a dry-run or rejected template must not be audited")
+
+
+@scenario("S31", "ACL template apply + CSV export/sync round-trip")
+def run_s31(client: SidecarClient) -> None:
+    """S31 ACL 模板落地与 CSV 往返；测试集群没有 ACL authorizer 时 SKIP（S20 同款判别）。"""
+    principal = f"User:smoke-tpl-{RUN}"
+    topic = f"dbx-smoke-acl-{RUN}"
+    group = f"smoke-acl-grp-{RUN}"
+    writable = make_connection("smoke-main", read_only=False, allow_delete=True)
+    connect(client, writable)
+
+    def call(method, **params):
+        return data_of(domain(client, method, params))
+
+    def export() -> dict:
+        result = call("kafka/acls/csv/export")
+        if result.get("filename") != "acls.csv" or not (result.get("content") or "").startswith(ACL_CSV_HEADER + "\n"):
+            raise AssertionError(f"acls/csv/export envelope unexpected: {result}")
+        if result.get("count") != len((result.get("content") or "").splitlines()) - 1:
+            raise AssertionError(f"acls/csv/export count does not match the content: {result.get('count')}")
+        return result
+
+    def mine(rows) -> list:
+        """Our principal's rows out of CSV lines (str) or ACL bindings (dicts)."""
+        lines = rows.splitlines() if isinstance(rows, str) else [acl_csv_line(row) for row in rows]
+        return sorted(line for line in lines if line.startswith(principal + ","))
+
+    def sync(lines, dry_run=False):
+        return call("kafka/acls/csv/sync", content="\n".join([ACL_CSV_HEADER] + lines) + "\n", dryRun=dry_run)
+
+    def exported_as(want):
+        rows = mine(export().get("content"))
+        return rows if rows == want else None
+
+    # CSV 解析校验是纯函数，与 authorizer 无关：任何集群上都先验（-32602）
+    expect_param_error(lambda: call("kafka/acls/csv/sync", content=""), ("content is required",))
+    expect_param_error(lambda: call("kafka/acls/csv/sync", content="a,b,c"), ("line 1: expected 7 columns, got 3",))
+    expect_param_error(lambda: call("kafka/acls/csv/sync", content=f"{principal},TOPIC,LITERAL,x,READ,ALLOW,"), ("line 1: column 7 is blank",))
+    expect_param_error(lambda: call("kafka/acls/csv/sync", content=f"{principal},BOGUS,LITERAL,x,READ,ALLOW,*"), ("line 1: invalid resourcetype",))
+
+    # 没有 authorizer 时 DescribeACLs 报 SECURITY_DISABLED：导出 / 同步都拿不到现状
+    try:
+        export()
+    except SidecarError as cause:
+        if is_method_not_registered(cause):
+            raise SkipScenario(f"backend not implemented: {cause}")
+        if is_no_authorizer(cause):
+            raise SkipScenario(f"test container has no ACL authorizer: {cause}")
+        raise
+
+    read_only_acl = acl_line(principal, "TOPIC", "LITERAL", topic, "READ")
+    write_acl = acl_line(principal, "TOPIC", "LITERAL", topic, "WRITE")
+    template_lines = sorted(
+        [acl_line(principal, "TOPIC", "LITERAL", topic, op) for op in ("READ", "DESCRIBE")]
+        + [acl_line(principal, "GROUP", "LITERAL", group, op) for op in ("READ", "DESCRIBE")])
+    created = False
+    try:
+        mark = len(client.events)
+        applied = call("kafka/acls/template/create", kind="consumer", principal=principal, topics=[topic], groups=[group])
+        if (applied.get("applied") is not True or applied.get("errors") != []
+                or sorted(acl_csv_line(acl) for acl in applied.get("acls") or []) != template_lines):
+            raise AssertionError(f"acls/template/create unexpected: {applied}")
+        require_audit(client, mark, "acls-template-create", "ok")
+        created = True
+        wait_until(lambda: exported_as(template_lines), "template ACLs visible in acls/csv/export")
+
+        # CSV 是期望全集：导出快照原样回灌无差异（dryRun 与实际执行都只出空计划，不落写）
+        snapshot = (export().get("content") or "").splitlines()[1:]
+        without_read = [line for line in snapshot if line != read_only_acl]
+        plus_write = snapshot + [write_acl]
+        for dry_run in (True, False):
+            plan = sync(snapshot, dry_run=dry_run)
+            if plan.get("applied") is not False or plan.get("errors") != [] or mine(plan.get("toAdd") or []) or mine(plan.get("toDelete") or []):
+                raise AssertionError(f"re-syncing the exported snapshot must be a no-op: {plan}")
+        plan = sync(without_read, dry_run=True)
+        if plan.get("applied") is not False or mine(plan.get("toDelete")) != [read_only_acl]:
+            raise AssertionError(f"dry-run plan must list the missing ACL under toDelete: {plan}")
+
+        # 可写但 allow_delete=false：有待删项被拦；只新增的同步照常
+        connect(client, make_connection("smoke-nodelete", read_only=False, allow_delete=False))
+        mark = len(client.events)
+        expect_blocked(lambda: sync(without_read), ("allow delete", "blocked"))
+        require_audit(client, mark, "acls-csv-sync", "denied")
+        wait_until(lambda: exported_as(template_lines), "blocked sync left the ACLs untouched")
+        mark = len(client.events)
+        added = sync(plus_write)
+        if (added.get("applied") is not True or added.get("errors") != []
+                or mine(added.get("toAdd")) != [write_acl] or mine(added.get("toDelete"))):
+            raise AssertionError(f"add-only sync on an allow_delete=false connection unexpected: {added}")
+        require_audit(client, mark, "acls-csv-sync", "ok")
+        wait_until(lambda: exported_as(sorted(template_lines + [write_acl])), "added ACL visible in acls/csv/export")
+
+        # 只读连接：无论增删一律 blocked
+        connect(client, make_connection("smoke-ro"))
+        mark = len(client.events)
+        expect_blocked(lambda: sync(without_read), ("read-only", "blocked"))
+        require_audit(client, mark, "acls-csv-sync", "denied")
+
+        # 可写：同步把集群拉回期望集（多的删、缺的补），再同步一次是 no-op
+        connect(client, writable)
+        mark = len(client.events)
+        removed = sync(without_read)
+        if (removed.get("applied") is not True or removed.get("errors") != []
+                or mine(removed.get("toDelete")) != sorted([read_only_acl, write_acl]) or mine(removed.get("toAdd"))):
+            raise AssertionError(f"sync removing the extra ACLs unexpected: {removed}")
+        require_audit(client, mark, "acls-csv-sync", "ok")
+        wait_until(lambda: exported_as([line for line in template_lines if line != read_only_acl]), "removed ACLs gone from the export")
+        restored = sync(snapshot)
+        if (restored.get("applied") is not True or restored.get("errors") != []
+                or mine(restored.get("toAdd")) != [read_only_acl] or mine(restored.get("toDelete"))):
+            raise AssertionError(f"sync restoring the missing ACL unexpected: {restored}")
+        wait_until(lambda: exported_as(template_lines), "restored ACL visible in acls/csv/export")
+        again = sync(snapshot)
+        if again.get("applied") is not False or again.get("toAdd") or again.get("toDelete"):
+            raise AssertionError(f"a second sync of the same CSV must be a no-op: {again}")
+    finally:
+        if created:
+            # 失败路径也尽力清场，不给容器留模板 ACL（topic 与 group 两类资源）
+            for resource_type in ("topic", "group"):
+                try:
+                    domain(client, "kafka/acls/delete", {"filter": {"resourceType": resource_type, "principal": principal}})
+                except Exception:  # noqa: BLE001 - 清场尽力而为
+                    pass
+
+
 def main() -> int:
     steps = [
         ("S1", "initialize + connection/test without params -> -32602", run_s1),
@@ -1605,6 +3343,17 @@ def main() -> int:
         ("S18", "runtime SOCKS5 proxy route: dial, auth, data path, failure modes", run_s18),
         ("S19", "consume cancel: mid-flight stop returns cancelled partial result", run_s19),
         ("S20", "acls create -> minimal-filter list -> delete lifecycle", run_s20),
+        ("S21", "cluster/stats + brokers/logdirs vs live cluster", run_s21),
+        ("S22", "groups/lag, producers, quotas, offsets/delete", run_s22),
+        ("S23", "topics/analysis start/status/cancel converge", run_s23),
+        ("S24", "messages/filter/test: CEL evaluation + errors", run_s24),
+        ("S25", "policy gates: read-only + allow_delete (admin)", run_s25),
+        ("S26", "writable: topics/clone, replication, recreate", run_s26),
+        ("S27", "writable: broker config, quotas, logdirs/move", run_s27),
+        ("S28", "ksql: validation, info, lists, execute, gates", run_s28),
+        ("S29", "metrics: validation, export, push, graphs (mock)", run_s29),
+        ("S30", "acls/template/create dry-run expansion", run_s30),
+        ("S31", "ACL template apply + CSV export/sync round-trip", run_s31),
     ]
 
     ok, reason = kafka_reachable()
@@ -1637,7 +3386,7 @@ def main() -> int:
         for _, _, fn in steps:
             fn(client)
     finally:
-        for connection_id in ("smoke-main", "smoke-ro", "smoke-sr", "smoke-glue", "smoke-pb", "smoke-oauth", "smoke-sasl", "smoke-sasl-bad", "smoke-tls", "smoke-tls-badca", "smoke-tls-nocert", "smoke-tls-insecure"):
+        for connection_id in ("smoke-main", "smoke-ro", "smoke-sr", "smoke-glue", "smoke-pb", "smoke-oauth", "smoke-sasl", "smoke-sasl-bad", "smoke-tls", "smoke-tls-badca", "smoke-tls-nocert", "smoke-tls-insecure", "smoke-nodelete", "smoke-ksql", "smoke-ksql-ro", "smoke-ksql-nodelete", "smoke-ksql-bad", "smoke-metrics", "smoke-metrics-redir", "smoke-metrics-dead", "smoke-metrics-plain", "smoke-metrics-bad"):
             try:
                 client.request("connection/disconnect", {"connection": {"id": connection_id}})
             except Exception:

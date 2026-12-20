@@ -65,6 +65,31 @@ Inline connection parameters for connection tools: `brokers` (required),
 `tlsCaCert`/`tlsClientCert`/`tlsClientKey`,
 `schemaRegistry`/`schemaRegistryUrl`/`schemaRegistryUsername`/`schemaRegistryPassword`,
 `clientId`, `readOnly`, `allowDelete` (camelCase, aligned with the connection form).
+Fields not available inline in stdio (they need a saved workbench connection):
+ZooKeeper discovery, Kerberos, OAUTHBEARER/MSK IAM, AWS Glue SR, plus the JSON
+fields added in 0.1.59 / 0.1.61 — Kafka Connect (`connect_*`), ksqlDB
+(`ksqldb_*`), metrics (`metrics_*`), and data masking (`data_masking`).
+
+### New `kafka_messages_digest` parameters (0.1.61)
+
+The tool count is still **11**. The consume-family tool `kafka_messages_digest`
+gained three optional parameters with the same semantics as the workbench message
+panel (full detail in the [Kafka MCP reference](MCP.zh-CN.md)):
+
+| Parameter | Values | When to use |
+| --- | --- | --- |
+| `keySerde` / `valueSerde` | `string` (default), `hex`, `base64`, `int32`, `int64`, `uint32`, `uint64`, `uuid`, `msgpack`, `protobuf-raw`, `avro-embedded`, `consumer-offsets` (case-insensitive) | When messages are not plain text: `hex` / `uuid` for binary keys, `msgpack` for MessagePack, `protobuf-raw` for schema-less Protobuf, `consumer-offsets` for `__consumer_offsets`. `valueSerde` cannot be combined with `schema` |
+| `celFilter` | CEL expression that returns a bool | For field-level compound conditions such as `record.value.amount > 1000 && has(record.value.flag)`; the only variable is `record` (`key` / `value` are parsed when the text is JSON, `keyAsText` / `valueAsText` hold the raw text, plus `headers`, `partition` / `offset` / `timestampMs`) |
+
+- When the connection has data masking configured (workbench field
+  `data_masking`), masking runs before every filter: digest statistics, samples,
+  and cursor pages all carry masked values, and neither `celFilter` nor the text
+  filters can match masked content. Inline stdio connections cannot configure
+  masking.
+- Records whose `celFilter` evaluation fails are treated as non-matching, and the
+  digest response does not report the failure count (implementation as of 0.1.61).
+  If the result is unexpectedly small, validate the expression in the workbench
+  CEL editor's test endpoint first.
 
 ## Safety gates (read first)
 
@@ -97,7 +122,13 @@ Inline connection parameters for connection tools: `brokers` (required),
 - **Produce over 64 KiB**: the error includes the actual size and the limit; route
   large payloads through the workbench.
 - **Enum case**: `format`, `panel`, `offsetStrategy`, `matchMode`, and `resetTo` are
-  case-insensitive; string booleans accept `true/false/1/0/yes/no/on/off`.
+  case-insensitive; string booleans accept `true/false/1/0/yes/no/on/off`. The
+  0.1.61 `keySerde` / `valueSerde` values are case-insensitive as well.
+- **Digest returns fewer or zero rows after adding `celFilter`**: records whose
+  evaluation raised are treated as non-matching and the response does not say so —
+  guard optional fields with `has(record.value.x)`, or drop `celFilter` and compare
+  `matched`. A wrong SerDe (for example `int32` on an 8-byte value) shows up as a
+  `decodeFailures` count plus `decodeNote`.
 
 ## Verification
 
