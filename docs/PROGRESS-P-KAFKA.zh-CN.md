@@ -2109,3 +2109,18 @@ beta.2 修复后的遗留：
 - `docs/COMPARISON.zh-CN.md` / `docs/COMPARISON.en.md`：新增「kafbat UI
   对标清单」。
 - `docs/PROGRESS-B-KAFKA.zh-CN.md`：追加指向本节的后端增量指针。
+
+### 0.1.62（2026-12-24 beta / 12-25 正式，依赖例行升级；预发版 kafka-v0.1.62-beta.1 = 7887ca0；正式版 kafka-v0.1.62）
+
+**转正**（2026-12-25）：沿用历史流程，插件代码与 `kafka-v0.1.62-beta.1` 完全一致，只改版本号
+（`manifest.json`）与 `.dbx-store.json` 正式版发布说明并更新本节；tag `kafka-v0.1.62` 发布正式版。
+
+- 仅依赖升级，功能与协议无变更：backend `cel.dev/cel-go` 0.32.0 → 0.33.5
+  （#105）、`aws-sdk-go-v2/service/glue` 1.167.0 → 1.181.1（#108）；
+  frontend `vite` 8.3.6 → 8.4.4（#106）、`@vitejs/plugin-vue` 6.0.10 →
+  6.1.2（#107），dependabot #105–#108。
+- 验证（release 说明口径）：backend 合并前后 `go build ./...` /
+  `go test ./...` 全绿（#105 的 PR CI 唯一失败为 darwin-arm64 打包 job
+  15 分钟被取消，属基础设施问题，非 cel-go 0.33.5 不兼容）；frontend
+  `pnpm install` / typecheck / 单测全绿；beta.1 发布管线五平台构建全绿；
+  正式版发布管线跑过 validate 与五平台构建。
