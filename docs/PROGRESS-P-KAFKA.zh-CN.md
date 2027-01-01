@@ -2124,3 +2124,37 @@ beta.2 修复后的遗留：
   15 分钟被取消，属基础设施问题，非 cel-go 0.33.5 不兼容）；frontend
   `pnpm install` / typecheck / 单测全绿；beta.1 发布管线五平台构建全绿；
   正式版发布管线跑过 validate 与五平台构建。
+
+### 0.1.63-beta.1（2027-01-01 beta，依赖例行升级；预发版 kafka-v0.1.63-beta.1）
+
+- 仅依赖升级，功能与协议无变更。dependabot 三单：#109 `@codemirror/view`
+  6.44.3 → 6.44.5、#111 `aws-sdk-go-v2/config` 1.33.16 → 1.34.4、#112
+  `aws-sdk-go-v2/credentials` 1.21.5 → 1.22.4（#109/#112 以 rebase-merge
+  直接进 main；#111 由 dependabot rebase 后合并进 main，rebase 版取
+  config 1.34.4 / credentials 1.22.4 / smithy-go 1.33.0，本地分支 rebase
+  到位时按「#111 版本优先」解 go.mod/go.sum 冲突，smithy-go 因
+  glue 1.181.5 的最低要求落在 1.33.1）。
+  其余例行 patch/minor：backend `service/glue` 1.181.1 → 1.181.5（连带
+  `smithy-go` 1.31.2 → 1.33.1）、`jsonschema-go` 0.4.3 → 0.4.4、
+  `klauspost/compress` 1.20.5 → 1.21.0、`pierrec/lz4/v4` 4.1.34 → 4.2.0、
+  `twmb/franz-go` 1.22.4 → 1.22.5、`pkg/kadm` 1.20.0 → 1.20.1；frontend
+  `vue` 3.5.43 → 3.5.48、`@lucide/vue` 1.90.0 → 1.97.0、`vite` 8.4.4 →
+  8.4.6、`@types/node` 26.6.11 → 26.6.12、`vue-tsc` 3.3.12 → 3.4.5。
+- **#110（typescript 6.0.3 → 7.1.2）拒绝并关闭**：TS 7 的 package `exports`
+  不含 `./lib/tsc`，`vue-tsc --noEmit` 启动即抛
+  `ERR_PACKAGE_PATH_NOT_EXPORTED`（vue-tsc 最新 3.4.5 复现同样错误）；
+  `@volar/typescript` 2.5.0-alpha.3 peer 显式声明 `typescript <7`——Volar
+  生态尚无 TS 7 支持版本。typescript 保持 `~6.0.3`（已是最新 6.x stable）。
+- 有意跳过 major（例行升级口径不跨大版本）：`vitest` /
+  `@vitest/coverage-v8` 4.1.11 → 5.1.2、`ag-grid-community` 36.2.0 → 37.0.0。
+- 验证：backend `gofmt -l` 无输出 / `go build` / `go vet` / `go test` 全绿；
+  frontend typecheck / vitest 51 文件 444 用例 / build 全绿；UI walkthrough
+  4/4；`scripts/validate_repo.py` PASS。dev 集群（apache/kafka KRaft +
+  redpanda SR + SASL/TLS 变体）上 `scripts/smoke_test.py` S1–S31
+  total=31 PASS=27 FAIL=0 SKIP=4（S3 内部 flag 子检查、S12 无 Glue、
+  S14 redpanda 不支持 PROTOBUF FDSet、S15 无 OAUTHBEARER 环境，均合法
+  SKIP），`scripts/smoke_mcp.py` K1–K19 total=19 PASS=19 FAIL=0 SKIP=0；
+  集群已 compose down -v 撤除。容器 smoke 跑在 #111 rebase 落位前的树
+  （与最终树仅差 aws config/credentials/smithy 三个 minor）；rebase 后
+  backend `go build`/`go vet`/`go test` 与 frontend typecheck / 444 单测
+  复跑全绿。
