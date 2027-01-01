@@ -2125,7 +2125,10 @@ beta.2 修复后的遗留：
   `pnpm install` / typecheck / 单测全绿；beta.1 发布管线五平台构建全绿；
   正式版发布管线跑过 validate 与五平台构建。
 
-### 0.1.63-beta.1（2027-01-01 beta，依赖例行升级；预发版 kafka-v0.1.63-beta.1）
+### 0.1.63（2027-01-01 beta / 正式，依赖例行升级；预发版 kafka-v0.1.63-beta.1 = f20338f；正式版 kafka-v0.1.63）
+
+**转正**（2027-01-01）：沿用历史流程，插件代码与 `kafka-v0.1.63-beta.1` 完全一致，只改版本号
+（`manifest.json`）与 `.dbx-store.json` 正式版发布说明并更新本节；tag `kafka-v0.1.63` 发布正式版。
 
 - 仅依赖升级，功能与协议无变更。dependabot 三单：#109 `@codemirror/view`
   6.44.3 → 6.44.5、#111 `aws-sdk-go-v2/config` 1.33.16 → 1.34.4、#112
